@@ -229,6 +229,28 @@ fn activity(name: &str, kind: usize) -> String {
     table.iter().find(|(key, _)| name.contains(key)).map(|(_, a)| format!(" activity {a} 1")).unwrap_or_default()
 }
 
+/// Делит меш ref.smd на части, чтобы каждая укладывалась в предел вершин.
+fn split_mesh(work: &Path) -> Res<(String, usize)> {
+    const TRIANGLES: usize = 10_000; // не больше 30 000 вершин в части
+    let src = work.join("ref.smd");
+    let text = at(fs::read_to_string(&src), "Не читается SMD", &src)?;
+    let (head, tail) = text.split_once("triangles\n").ok_or("В SMD нет блока triangles")?;
+    let lines: Vec<&str> = tail.lines().take_while(|l| l.trim() != "end")
+        .filter(|l| !l.trim().is_empty()).collect();
+    let parts = lines.chunks(TRIANGLES * 4); // материал и три вершины
+    let count = parts.len();
+    if count > 32 {
+        return Err("Модель слишком подробная даже для деления. Уменьшите её в Blender (Decimate).".into());
+    }
+    let mut bodies = String::new();
+    for (i, part) in parts.enumerate() {
+        let file = work.join(format!("ref_{i}.smd"));
+        at(fs::write(&file, format!("{head}triangles\n{}\nend\n", part.join("\n"))), "Не записывается часть", &file)?;
+        bodies += &format!("$body \"part{i}\" \"ref_{i}.smd\"\n");
+    }
+    Ok((bodies, count))
+}
+
 fn build(j: &Job) -> Res<String> {
     let mut j = j.clone();
     for s in [&mut j.gmod, &mut j.smd, &mut j.phys, &mut j.texture] {
@@ -352,12 +374,23 @@ end
     }
 
     let start = SystemTime::now() - Duration::from_secs(2);
-    let out = at(Command::new(&tool).arg("-game").arg(&game).arg("-nop4").arg(&qc)
-        .current_dir(&work).creation_flags(0x0800_0000).output(), "Не запускается studiomdl", &tool)?;
-    let log = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let run = || -> Res<(bool, String)> {
+        let out = at(Command::new(&tool).arg("-game").arg(&game).arg("-nop4").arg(&qc)
+            .current_dir(&work).creation_flags(0x0800_0000).output(), "Не запускается studiomdl", &tool)?;
+        let log = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        Ok((out.status.success(), log))
+    };
+    let (mut success, mut log) = run()?;
+    if log.to_lowercase().contains("too many verts") {
+        let (bodies, count) = split_mesh(&work)?;
+        let text = at(fs::read_to_string(&qc), "Не читается QC", &qc)?.replace("$body \"body\" \"ref.smd\"\n", &bodies);
+        at(fs::write(&qc, text), "Не записывается QC", &qc)?;
+        (success, log) = run()?;
+        log = format!("Вершин было слишком много: модель разделена на части ({count}) и собрана заново.\n{log}");
+    }
     let mdl = game.join("models").join(format!("{rel}.mdl"));
     let fresh = fs::metadata(&mdl).and_then(|m| m.modified()).map_or(false, |t| t >= start);
-    if !out.status.success() || !fresh {
+    if !success || !fresh {
         return Err(format!("{log}\nМодель не создана.").into());
     }
     if j.to_addon {
