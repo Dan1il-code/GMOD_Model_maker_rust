@@ -1,35 +1,29 @@
 //! Автообновление из релизов GitHub.
 use std::{fs, io::Read, sync::mpsc, thread, time::Duration};
 
-const API: &str = "https://api.github.com/repos/Dan1il-code/GMOD_Model_maker_rust/releases?per_page=20";
+const REPO: &str = "https://github.com/Dan1il-code/GMOD_Model_maker_rust";
 const AGENT: &str = "gmod-model-maker";
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Скачивает и ставит свежий стабильный релиз. Возвращает его номер.
+/// Используется обычная страница релизов, а не API с его лимитом запросов.
 fn install() -> Res<Option<String>> {
-    let text = ureq::get(API).set("User-Agent", AGENT).timeout(Duration::from_secs(15)).call()?.into_string()?;
-    let releases: serde_json::Value = serde_json::from_str(&text)?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let mut newest = None;
-    for r in releases.as_array().into_iter().flatten() {
-        if r["prerelease"].as_bool() == Some(true) {
-            continue;
-        }
-        let tag = r["tag_name"].as_str().unwrap_or("").trim_start_matches(['v', 'V']);
-        let asset = r["assets"].as_array().into_iter().flatten()
-            .find(|a| a["name"].as_str().is_some_and(|n| n.to_lowercase().ends_with(".exe")));
-        if let (Ok(v), Some(asset)) = (semver::Version::parse(tag), asset) {
-            if v > current && newest.as_ref().map_or(true, |(best, _)| v > *best) {
-                newest = Some((v, asset));
-            }
-        }
+    // /releases/latest перенаправляет на /releases/tag/<тег>
+    let page = ureq::get(&format!("{REPO}/releases/latest")).set("User-Agent", AGENT)
+        .timeout(Duration::from_secs(15)).call()?;
+    let Some((_, tag)) = page.get_url().split_once("/releases/tag/") else { return Ok(None) };
+    let tag = tag.to_string();
+    let version = semver::Version::parse(tag.trim_start_matches(['v', 'V']))?;
+    if version <= semver::Version::parse(env!("CARGO_PKG_VERSION"))? {
+        return Ok(None);
     }
-    let Some((version, asset)) = newest else { return Ok(None) };
-    let url = asset["browser_download_url"].as_str().ok_or("нет ссылки на файл")?;
+    let url = format!("{REPO}/releases/download/{tag}/GMOD.Model.maker.exe");
+    let reply = ureq::get(&url).set("User-Agent", AGENT).call()?;
+    let size: Option<usize> = reply.header("Content-Length").and_then(|n| n.parse().ok());
     let mut data = Vec::new();
-    ureq::get(url).set("User-Agent", AGENT).call()?.into_reader().take(200 << 20).read_to_end(&mut data)?;
-    if Some(data.len() as u64) != asset["size"].as_u64() || !data.starts_with(b"MZ") {
+    reply.into_reader().take(200 << 20).read_to_end(&mut data)?;
+    if size.is_some_and(|n| n != data.len()) || !data.starts_with(b"MZ") {
         return Err("файл скачался с ошибкой".into());
     }
     let file = std::env::temp_dir().join("gmm_update.exe");
