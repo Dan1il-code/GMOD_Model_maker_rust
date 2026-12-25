@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod ai;
 mod editor;
 mod update;
 use eframe::egui;

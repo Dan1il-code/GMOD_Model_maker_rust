@@ -56,7 +56,40 @@ impl Part {
     }
 }
 
+/// Разбирает JSON-ответ ИИ в фигуры.
+fn parse(text: &str) -> Result<Vec<Part>, String> {
+    let (a, b) = text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b).ok_or("В ответе нет списка фигур")?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(&text[a..=b]).map_err(|e| e.to_string())?;
+    let triple = |v: &serde_json::Value, d: f64| -> V { [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(d) as f32) };
+    let parts: Vec<Part> = list.iter().filter_map(|item| {
+        let kind = ["cube", "cylinder", "cone", "sphere"].iter().position(|k| item["kind"].as_str() == Some(*k))?;
+        Some(Part {
+            kind,
+            pos: triple(&item["pos"], 0.0),
+            size: triple(&item["size"], 16.0).map(|v| v.abs().clamp(0.5, 2000.0)),
+            rot: triple(&item["rot"], 0.0),
+            color: triple(&item["color"], 160.0).map(|c| c.clamp(0.0, 255.0) as u8),
+        })
+    }).take(200).collect();
+    if parts.is_empty() {
+        return Err("ИИ не вернул ни одной фигуры".into());
+    }
+    Ok(parts)
+}
+
+fn key_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("GMODModelMaker.key"))
+}
+
 pub struct Editor {
+    local: bool,
+    model: String,
+    models: Vec<String>,
+    prompt: String,
+    key: String,
+    answer: String,
+    previous: Vec<Part>,
+    pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     parts: Vec<Part>,
     selected: Option<usize>,
     yaw: f32, pitch: f32, dist: f32,
@@ -66,7 +99,9 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Editor { parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
+        Editor { local: false, model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None,
+            key: key_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default(),
+            parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
     }
 }
 
@@ -74,8 +109,70 @@ impl Editor {
     /// None: работаем дальше. Some(None): закрыть. Some(путь): модель сохранена.
     pub fn show(&mut self, ctx: &egui::Context, name: &str) -> Option<Option<PathBuf>> {
         let mut result = None;
+        if let Some(reply) = self.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.pending = None;
+            self.apply(reply);
+        }
         egui::SidePanel::right("parts").min_width(240.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("panel").show(ui, |ui| {
             ui.heading("Редактор");
+            egui::CollapsingHeader::new("AI Model Maker").default_open(true).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Например: деревянный стул"));
+                let mut refresh = false;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.local, false, "Claude");
+                    refresh = ui.radio_value(&mut self.local, true, "Ollama").clicked();
+                });
+                if self.local {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("ollama").width(170.0).selected_text(self.model.clone()).show_ui(ui, |ui| {
+                            for m in &self.models {
+                                ui.selectable_value(&mut self.model, m.clone(), m);
+                            }
+                        });
+                        refresh |= ui.button("⟳").on_hover_text("Обновить список").clicked();
+                    });
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("API-ключ Claude"));
+                }
+                if refresh {
+                    match crate::ai::ollama_models() {
+                        Ok(models) => {
+                            self.error = if models.is_empty() { "В Ollama нет моделей.".into() } else { String::new() };
+                            if !models.contains(&self.model) {
+                                self.model = models.first().cloned().unwrap_or_default();
+                            }
+                            self.models = models;
+                        }
+                        Err(e) => self.error = e,
+                    }
+                }
+                let source = if self.local { &self.model } else { &self.key };
+                let ready = self.pending.is_none() && !self.prompt.trim().is_empty() && !source.trim().is_empty();
+                if ui.add_enabled(ready, egui::Button::new("Сгенерировать")).clicked() {
+                    if let Some(p) = key_path().filter(|_| !self.local) {
+                        let _ = fs::write(p, self.key.trim());
+                    }
+                    self.error = "ИИ думает…".into();
+                    self.pending = Some(crate::ai::ask(self.local.then(|| self.model.clone()), self.key.clone(), self.prompt.clone(), ui.ctx().clone()));
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                }
+                ui.weak("Другой ИИ-чат: скопируйте запрос в любой ИИ-чат и вставьте ответ сюда.");
+                if ui.button("Копировать запрос").clicked() {
+                    let text = format!("{}\n\n{}", crate::ai::SYSTEM, self.prompt);
+                    ui.output_mut(|o| o.copied_text = text);
+                }
+                ui.add(egui::TextEdit::multiline(&mut self.answer).desired_rows(2).hint_text("Ответ ИИ (JSON)"));
+                if ui.button("Применить ответ").clicked() {
+                    self.apply(Ok(self.answer.clone()));
+                }
+                if !self.previous.is_empty() && ui.button("Вернуть прошлую модель").clicked() {
+                    std::mem::swap(&mut self.parts, &mut self.previous);
+                    self.selected = None;
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 for (kind, label) in NAMES.iter().enumerate() {
                     if ui.button(format!("+ {label}")).clicked() {
@@ -116,9 +213,23 @@ impl Editor {
                 result = Some(None);
             }
             ui.label(&self.error);
+            });
         });
         egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
         result
+    }
+
+    /// Заменяет модель ответом ИИ, старую оставляет для отката.
+    fn apply(&mut self, reply: Result<String, String>) {
+        match reply.and_then(|text| parse(&text)) {
+            Ok(parts) => {
+                self.previous = std::mem::replace(&mut self.parts, parts);
+                self.selected = None;
+                self.op = None;
+                self.error.clear();
+            }
+            Err(e) => self.error = e,
+        }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
