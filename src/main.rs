@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod editor;
+mod update;
 use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -372,6 +373,8 @@ end
 struct App {
     editor: editor::Editor,
     editing: bool,
+    updates: Option<mpsc::Receiver<(bool, String)>>,
+    version: (bool, String),
     job: Job,
     log: String,
     status: (String, egui::Color32),
@@ -476,6 +479,10 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(message) = self.updates.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.version = message;
+            self.updates = None;
+        }
         if self.editing {
             if let Some(saved) = self.editor.show(ctx, &self.job.name) {
                 self.editing = false;
@@ -491,6 +498,16 @@ impl eframe::App for App {
             ui.add_space(8.0);
             ui.label(egui::RichText::new("GMOD Model maker").size(22.0).strong().color(ACCENT));
             ui.weak("Компиляция SMD в модели Garry's Mod. Файл модели можно перетащить в окно.");
+            ui.horizontal(|ui| {
+                ui.weak(&self.version.1);
+                if self.version.0 && ui.button("Перезапустить").clicked() {
+                    if let Ok(exe) = std::env::current_exe() {
+                        if Command::new(exe).spawn().is_ok() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            });
             ui.add_space(8.0);
         });
         egui::TopBottomPanel::bottom("actions").show(ctx, |ui| {
@@ -674,8 +691,10 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let app = App { editor: Default::default(), editing: false, job, log: String::new(), status: ("Выберите SMD файл".into(), egui::Color32::GRAY), done: None, rx: None };
+    let app = App { editor: Default::default(), editing: false, updates: None, version: (false, "Проверка обновлений…".into()), job, log: String::new(), status: ("Выберите SMD файл".into(), egui::Color32::GRAY), done: None, rx: None };
     eframe::run_native("GMOD Model maker", options, Box::new(|cc| {
+        let mut app = app;
+        app.updates = Some(update::start(cc.egui_ctx.clone()));
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.style_mut(|s| {
             s.spacing.button_padding = egui::vec2(12.0, 6.0);
