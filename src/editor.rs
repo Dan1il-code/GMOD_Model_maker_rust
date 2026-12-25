@@ -1,6 +1,8 @@
 //! Простой 3D-редактор: модель собирается из примитивов.
 use eframe::egui::{self, Color32, Key, PointerButton, Pos2, Shape, Stroke};
 use std::{f32::consts::PI, fs, path::PathBuf};
+use crate::ai::{Event, CLAUDE, CUSTOM, OLLAMA, PROVIDERS};
+use std::time::Instant;
 
 type V = [f32; 3];
 const NAMES: [&str; 4] = ["Куб", "Цилиндр", "Конус", "Сфера"];
@@ -56,6 +58,47 @@ impl Part {
     }
 }
 
+/// Некоторые модели пишут цвета долями от 0 до 1.
+fn rgb(c: V) -> [u8; 3] {
+    let k = if c.iter().all(|&v| v <= 1.0) && c.iter().any(|&v| v > 0.0) { 255.0 } else { 1.0 };
+    c.map(|v| (v * k).clamp(0.0, 255.0) as u8)
+}
+
+fn to_json(parts: &[Part]) -> String {
+    let list: Vec<_> = parts.iter().map(|p| serde_json::json!({
+        "kind": (["cube", "cylinder", "cone", "sphere"][p.kind]), "pos": p.pos, "size": p.size,
+        "rot": p.rot, "color": p.color, "total": parts.len()
+    })).collect();
+    serde_json::Value::from(list).to_string()
+}
+
+/// Что видно без глаз: висящие, слишком тонкие и почти чёрные части.
+fn problems(parts: &[Part]) -> String {
+    let boxes: Vec<(V, V)> = parts.iter().map(|p| {
+        p.triangles().iter().flatten().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| {
+            ([0, 1, 2].map(|i| lo[i].min(v[i])), [0, 1, 2].map(|i| hi[i].max(v[i])))
+        })
+    }).collect();
+    // опора: всё, что касается земли напрямую или через другие части
+    let mut held: Vec<bool> = boxes.iter().map(|b| b.0[2] <= 1.0).collect();
+    for _ in 0..boxes.len() {
+        for i in 0..boxes.len() {
+            let touches = |j: usize| (0..3).all(|a| boxes[i].0[a] <= boxes[j].1[a] + 0.5 && boxes[j].0[a] <= boxes[i].1[a] + 0.5);
+            if !held[i] && (0..boxes.len()).any(|j| held[j] && touches(j)) {
+                held[i] = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if !held[i] { out += &format!("item {i} floats in the air\n"); }
+        if boxes[i].0[2] < -1.0 { out += &format!("item {i} goes below the ground\n"); }
+        if p.size.iter().any(|&v| v < 2.0) { out += &format!("item {i} is too thin\n"); }
+        if p.color.iter().all(|&v| v < 30) { out += &format!("item {i} is almost black\n"); }
+    }
+    if out.is_empty() { "none".into() } else { out }
+}
+
 /// Разбирает JSON-ответ ИИ в фигуры.
 fn parse(text: &str) -> Result<Vec<Part>, String> {
     let (a, b) = text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b).ok_or("В ответе нет списка фигур")?;
@@ -68,7 +111,7 @@ fn parse(text: &str) -> Result<Vec<Part>, String> {
             pos: triple(&item["pos"], 0.0),
             size: triple(&item["size"], 16.0).map(|v| v.abs().clamp(0.5, 2000.0)),
             rot: triple(&item["rot"], 0.0),
-            color: triple(&item["color"], 160.0).map(|c| c.clamp(0.0, 255.0) as u8),
+            color: rgb(triple(&item["color"], 160.0)),
         })
     }).take(200).collect();
     if parts.is_empty() {
@@ -77,19 +120,31 @@ fn parse(text: &str) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-fn key_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("GMODModelMaker.key"))
+fn key_path(provider: usize) -> Option<PathBuf> {
+    let file = if provider == CLAUDE { "GMODModelMaker.key".into() } else { format!("GMODModelMaker.{}.key", PROVIDERS[provider].1) };
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(file))
+}
+
+fn load_key(provider: usize) -> String {
+    key_path(provider).and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default()
 }
 
 pub struct Editor {
-    local: bool,
+    provider: usize,
+    url: String,
     model: String,
     models: Vec<String>,
     prompt: String,
     key: String,
     answer: String,
     previous: Vec<Part>,
-    pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending: Option<std::sync::mpsc::Receiver<Event>>,
+    stream: String,
+    started: Instant,
+    task: String,
+    checks: u8,
+    checks_left: u8,
+    draft: Vec<Part>,
     parts: Vec<Part>,
     selected: Option<usize>,
     yaw: f32, pitch: f32, dist: f32,
@@ -99,8 +154,8 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Editor { local: false, model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None,
-            key: key_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default(),
+        Editor { provider: CLAUDE, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, checks_left: 0, draft: Vec::new(),
+            key: load_key(CLAUDE),
             parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
     }
 }
@@ -109,37 +164,51 @@ impl Editor {
     /// None: работаем дальше. Some(None): закрыть. Some(путь): модель сохранена.
     pub fn show(&mut self, ctx: &egui::Context, name: &str) -> Option<Option<PathBuf>> {
         let mut result = None;
-        if let Some(reply) = self.pending.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.pending = None;
-            self.apply(reply);
-        }
+        self.poll(ctx);
         egui::SidePanel::right("parts").min_width(240.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("panel").show(ui, |ui| {
             ui.heading("Редактор");
             egui::CollapsingHeader::new("AI Model Maker").default_open(true).show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Например: деревянный стул"));
                 let mut refresh = false;
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.local, false, "Claude");
-                    refresh = ui.radio_value(&mut self.local, true, "Ollama").clicked();
+                let old = self.provider;
+                egui::ComboBox::from_id_salt("provider").width(200.0).selected_text(PROVIDERS[old].0).show_ui(ui, |ui| {
+                    for (i, p) in PROVIDERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.provider, i, p.0);
+                    }
                 });
-                if self.local {
+                if old != self.provider {
+                    // у каждого сервиса свой ключ
+                    self.key = load_key(self.provider);
+                    self.url = PROVIDERS[self.provider].2.into();
+                    self.model.clear();
+                    self.models.clear();
+                    self.error.clear();
+                    refresh = self.provider == OLLAMA;
+                }
+                if self.provider == CUSTOM {
+                    ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("http://127.0.0.1:1234/v1"));
+                }
+                if self.provider != OLLAMA {
+                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("API-ключ"));
+                }
+                if self.provider != CLAUDE {
+                    ui.add(egui::TextEdit::singleline(&mut self.model).hint_text("Название модели"));
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("ollama").width(170.0).selected_text(self.model.clone()).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("model").width(170.0).selected_text("Список моделей").show_ui(ui, |ui| {
                             for m in &self.models {
                                 ui.selectable_value(&mut self.model, m.clone(), m);
                             }
                         });
-                        refresh |= ui.button("⟳").on_hover_text("Обновить список").clicked();
+                        refresh |= ui.button("⟳").on_hover_text("Загрузить список").clicked();
                     });
-                } else {
-                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("API-ключ Claude"));
                 }
+                let url = if self.provider == CUSTOM || !self.url.is_empty() { self.url.clone() } else { PROVIDERS[self.provider].2.into() };
                 if refresh {
-                    match crate::ai::ollama_models() {
+                    match crate::ai::models(self.provider, &url, &self.key) {
                         Ok(models) => {
-                            self.error = if models.is_empty() { "В Ollama нет моделей.".into() } else { String::new() };
-                            if !models.contains(&self.model) {
+                            self.error = if models.is_empty() { "Список моделей пуст.".into() } else { String::new() };
+                            if self.model.is_empty() && self.provider == OLLAMA {
                                 self.model = models.first().cloned().unwrap_or_default();
                             }
                             self.models = models;
@@ -147,17 +216,37 @@ impl Editor {
                         Err(e) => self.error = e,
                     }
                 }
-                let source = if self.local { &self.model } else { &self.key };
-                let ready = self.pending.is_none() && !self.prompt.trim().is_empty() && !source.trim().is_empty();
-                if ui.add_enabled(ready, egui::Button::new("Сгенерировать")).clicked() {
-                    if let Some(p) = key_path().filter(|_| !self.local) {
+                let has_key = !self.key.trim().is_empty() || self.provider == OLLAMA || self.provider == CUSTOM;
+                let has_model = self.provider == CLAUDE || !self.model.trim().is_empty();
+                let ready = self.pending.is_none() && !self.prompt.trim().is_empty() && has_key && has_model && !url.is_empty();
+                ui.horizontal(|ui| {
+                    ui.label("Самопроверок:");
+                    ui.add(egui::DragValue::new(&mut self.checks).range(0..=3));
+                });
+                let mut request = None;
+                if ui.add_enabled(ready, egui::Button::new("Сгенерировать новую")).clicked() {
+                    self.task = self.prompt.clone();
+                    request = Some(self.prompt.clone());
+                }
+                if ui.add_enabled(ready && !self.parts.is_empty(), egui::Button::new("Изменить текущую")).on_hover_text("Например: покрась ножки в красный").clicked() {
+                    self.task = self.prompt.clone();
+                    request = Some(format!("Current model:\n{}\nChange request: {}\nReturn the full updated array, keep everything else as it is.",
+                        to_json(&self.parts), self.prompt));
+                }
+                if let Some(request) = request {
+                    if let Some(p) = key_path(self.provider).filter(|_| !self.key.trim().is_empty()) {
                         let _ = fs::write(p, self.key.trim());
                     }
-                    self.error = "ИИ думает…".into();
-                    self.pending = Some(crate::ai::ask(self.local.then(|| self.model.clone()), self.key.clone(), self.prompt.clone(), ui.ctx().clone()));
+                    self.previous = std::mem::take(&mut self.parts);
+                    self.draft.clear();
+                    self.checks_left = self.checks;
+                    self.selected = None;
+                    self.op = None;
+                    self.send(request, ui.ctx());
                 }
-                if self.pending.is_some() {
-                    ui.spinner();
+                if self.pending.is_some() && ui.button("Отмена").clicked() {
+                    self.pending = None;
+                    self.parts = if self.draft.is_empty() { self.previous.clone() } else { self.draft.clone() };
                 }
                 ui.weak("Другой ИИ-чат: скопируйте запрос в любой ИИ-чат и вставьте ответ сюда.");
                 if ui.button("Копировать запрос").clicked() {
@@ -168,7 +257,7 @@ impl Editor {
                 if ui.button("Применить ответ").clicked() {
                     self.apply(Ok(self.answer.clone()));
                 }
-                if !self.previous.is_empty() && ui.button("Вернуть прошлую модель").clicked() {
+                if self.pending.is_none() && !self.previous.is_empty() && ui.button("Вернуть прошлую модель").clicked() {
                     std::mem::swap(&mut self.parts, &mut self.previous);
                     self.selected = None;
                 }
@@ -203,7 +292,7 @@ impl Editor {
             }
             ui.separator();
             ui.weak("G двигать, R вращать, S размер\nЩелчок: применить, Esc: отмена\nShift+D копия, Delete удалить\nПравая кнопка: камера, колесо: зум");
-            if ui.add_enabled(!self.parts.is_empty(), egui::Button::new("Готово, в компиляцию")).clicked() {
+            if ui.add_enabled(self.pending.is_none() && !self.parts.is_empty(), egui::Button::new("Готово, в компиляцию")).clicked() {
                 match self.export(name) {
                     Ok(path) => result = Some(Some(path)),
                     Err(e) => self.error = e.to_string(),
@@ -215,8 +304,82 @@ impl Editor {
             ui.label(&self.error);
             });
         });
-        egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.pending.is_some() {
+                self.progress(ui);
+            }
+            self.viewport(ui);
+        });
         result
+    }
+
+    /// Забирает новые куски ответа и достраивает модель из готовых фигур.
+    fn send(&mut self, request: String, ctx: &egui::Context) {
+        let url = if self.url.is_empty() { PROVIDERS[self.provider].2.into() } else { self.url.clone() };
+        self.stream.clear();
+        self.error.clear();
+        self.started = Instant::now();
+        self.pending = Some(crate::ai::ask(self.provider, url, self.model.trim().to_string(),
+            self.key.clone(), request, ctx.clone()));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pending else { return };
+        let mut end = None;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::Piece(text) => self.stream.push_str(&text),
+                Event::Done => end = Some(Ok(())),
+                Event::Fail(e) => end = Some(Err(e)),
+            }
+        }
+        if let Some(cut) = self.stream.rfind('}') {
+            if let Ok(parts) = parse(&format!("{}]", &self.stream[..=cut])) {
+                self.parts = parts;
+            }
+        }
+        if let Some(end) = end {
+            self.pending = None;
+            match end.and_then(|()| parse(&self.stream)) {
+                Ok(parts) => {
+                    self.error = format!("Готово: 100%, фигур: {}", parts.len());
+                    self.parts = parts;
+                    if self.checks_left > 0 {
+                        // показываем ИИ его же работу и найденные проблемы
+                        self.checks_left -= 1;
+                        self.draft = self.parts.clone();
+                        let request = format!("Task: {}\nYour model:\n{}\nAutomatic checks found:\n{}\nRe-check it critically: does it really look like the task, is any piece missing or misplaced, are proportions and colors right? Return the full corrected array.",
+                            self.task, to_json(&self.draft), problems(&self.draft));
+                        self.send(request, ctx);
+                    }
+                }
+                Err(e) => {
+                    self.parts = if self.draft.is_empty() { self.previous.clone() } else { self.draft.clone() };
+                    self.error = e;
+                }
+            }
+        }
+    }
+
+    fn progress(&self, ui: &mut egui::Ui) {
+        // ИИ сам сообщает в "total", сколько фигур задумал
+        let total = self.stream.split("\"total\"").nth(1).and_then(|t| {
+            t.trim_start_matches([':', ' ', '\n']).split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()
+        }).filter(|&t| t > 0);
+        let (done, secs) = (self.parts.len(), self.started.elapsed().as_secs());
+        let (value, text) = match total {
+            Some(total) => {
+                let value = (done as f32 / total as f32).min(0.99);
+                (value, format!("{}% · фигур {done} из {total} · {secs} с", (value * 100.0) as u32))
+            }
+            None => (0.0, format!("ИИ думает… {secs} с")),
+        };
+        let stage = if self.draft.is_empty() { "Создание" } else { "Самопроверка" };
+        ui.add(egui::ProgressBar::new(value).text(format!("{stage}: {text}")).animate(true));
+        if let Some(part) = self.parts.last() {
+            ui.weak(format!("Добавлено: {}", NAMES[part.kind]));
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     /// Заменяет модель ответом ИИ, старую оставляет для отката.
