@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod editor;
 use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ const IMAGES: [&str; 5] = ["png", "tga", "jpg", "jpeg", "bmp"];
 
 #[derive(Clone)]
 struct Job {
-    gmod: String, smd: String, phys: String, texture: String, folder: String, name: String, surface: String, addon: String, to_addon: bool, fit: bool, fit_size: f64,
+    gmod: String, smd: String, phys: String, texture: String, folder: String, name: String, surface: String, addon: String, to_addon: bool, fit: bool, fit_size: f64, kind: usize, anims: Vec<String>,
     offset: [f64; 3], yaw: f64, scale: f64, mass: f64, concave: bool,
 }
 
@@ -54,7 +55,7 @@ fn image_named(dir: &Path, stem: &str) -> Option<PathBuf> {
 }
 
 /// Масштаб, поворот вокруг Z и сдвиг. Возвращает имена материалов.
-fn transform(src: &str, dst: &Path, j: &Job) -> Res<Vec<String>> {
+fn transform(src: &str, dst: &Path, j: &Job, need_mesh: bool) -> Res<Vec<String>> {
     let text = String::from_utf8_lossy(&at(fs::read(src), "Не читается SMD", Path::new(src))?).into_owned();
     let a = j.yaw.to_radians();
     let rot = |x: f64, y: f64| (x * a.cos() - y * a.sin(), x * a.sin() + y * a.cos());
@@ -118,7 +119,7 @@ fn transform(src: &str, dst: &Path, j: &Job) -> Res<Vec<String>> {
         out.push_str(&new);
         out.push('\n');
     }
-    if !has_mesh {
+    if need_mesh && !has_mesh {
         return Err("В SMD нет геометрии (блока triangles).".into());
     }
     at(fs::write(dst, out), "Не записывается файл", dst)?;
@@ -216,6 +217,17 @@ fn fit_scale(smd: &str, target: f64) -> Res<f64> {
     Ok(target / size)
 }
 
+/// Действие анимации по имени файла.
+fn activity(name: &str, kind: usize) -> String {
+    let table: &[(&str, &str)] = match kind {
+        2 => &[("idle", "ACT_IDLE"), ("walk", "ACT_WALK"), ("run", "ACT_RUN")],
+        3 => &[("idle", "ACT_VM_IDLE"), ("draw", "ACT_VM_DRAW"), ("deploy", "ACT_VM_DRAW"), ("reload", "ACT_VM_RELOAD"),
+            ("fire", "ACT_VM_PRIMARYATTACK"), ("shoot", "ACT_VM_PRIMARYATTACK")],
+        _ => &[],
+    };
+    table.iter().find(|(key, _)| name.contains(key)).map(|(_, a)| format!(" activity {a} 1")).unwrap_or_default()
+}
+
 fn build(j: &Job) -> Res<String> {
     let mut j = j.clone();
     for s in [&mut j.gmod, &mut j.smd, &mut j.phys, &mut j.texture] {
@@ -255,9 +267,9 @@ fn build(j: &Job) -> Res<String> {
         move_files(&old_mats, &mats, "")?;
     }
 
-    let materials = transform(&j.smd, &work.join("ref.smd"), j)?;
+    let materials = transform(&j.smd, &work.join("ref.smd"), j, true)?;
     let phys = if j.phys.is_empty() { &j.smd } else { &j.phys };
-    transform(phys, &work.join("phys.smd"), j)?;
+    transform(phys, &work.join("phys.smd"), j, true)?;
 
     let dir = Path::new(&j.smd).parent().unwrap_or(Path::new("."));
     for m in &materials {
@@ -276,11 +288,67 @@ fn build(j: &Job) -> Res<String> {
     }
 
     let concave = if j.concave { "\t$concave\n\t$maxconvexpieces 128\n" } else { "" };
+    let mut text = format!("$modelname \"{rel}.mdl\"\n$body \"body\" \"ref.smd\"\n$surfaceprop \"{}\"\n$cdmaterials \"models/{rel}/\"\n", j.surface);
+    let biped = j.kind == 1 && fs::read_to_string(work.join("ref.smd"))?.contains("ValveBiped.Bip01_Pelvis");
+    if j.kind == 0 {
+        text += "$staticprop\n";
+    }
+    if biped {
+        text += "$includemodel \"m_anm.mdl\"\n";
+    }
+    let stem = |p: &String| clean(&Path::new(p).file_stem().unwrap_or_default().to_string_lossy());
+    let mut anims = if j.kind == 0 { Vec::new() } else { j.anims.clone() };
+    anims.sort_by_key(|p| !stem(p).contains("idle")); // idle должна быть первой
+    if !anims.first().is_some_and(|p| stem(p).contains("idle")) {
+        let act = ["", "", " activity ACT_IDLE 1", " activity ACT_VM_IDLE 1"][j.kind];
+        text += &format!("$sequence \"idle\" \"ref.smd\"{act}\n");
+    }
+    for (i, p) in anims.iter().enumerate() {
+        let name = stem(p);
+        transform(p, &work.join(format!("anim{i}.smd")), j, false)?;
+        let looped = if ["idle", "walk", "run"].iter().any(|k| name.contains(k)) { " loop" } else { "" };
+        text += &format!("$sequence \"{name}\" \"anim{i}.smd\" fps 30{looped}{}\n", activity(&name, j.kind));
+    }
+    text += &if j.kind == 1 {
+        format!("$collisionjoints \"phys.smd\"\n{{\n\t$mass {}\n\t$inertia 10\n\t$damping 0.01\n\t$rotdamping 1.5\n}}\n", j.mass)
+    } else {
+        format!("$collisionmodel \"phys.smd\"\n{{\n\t$mass {}\n{concave}}}\n", j.mass)
+    };
     let qc = work.join("model.qc");
-    at(fs::write(&qc, format!(
-        "$modelname \"{rel}.mdl\"\n$staticprop\n$body \"body\" \"ref.smd\"\n$surfaceprop \"{}\"\n\
-         $cdmaterials \"models/{rel}/\"\n$sequence \"idle\" \"ref.smd\"\n\
-         $collisionmodel \"phys.smd\"\n{{\n\t$mass {}\n{concave}}}\n", j.surface, j.mass)), "Не записывается QC", &qc)?;
+    at(fs::write(&qc, text), "Не записывается QC", &qc)?;
+
+    // Lua: чтобы оружие и модель игрока появились в меню игры
+    let id = format!("gmm_{}", clean(&rel));
+    let lua = match j.kind {
+        3 => Some(("lua/weapons", format!(r#"SWEP.PrintName = "{id}"
+SWEP.Category = "GMOD Model maker"
+SWEP.Spawnable = true
+SWEP.ViewModel = "models/{rel}.mdl"
+SWEP.WorldModel = "models/{rel}.mdl"
+SWEP.Primary = {{ ClipSize = 30, DefaultClip = 90, Automatic = true, Ammo = "SMG1" }}
+SWEP.Secondary = {{ ClipSize = -1, DefaultClip = -1, Automatic = false, Ammo = "none" }}
+
+function SWEP:PrimaryAttack()
+    if not self:CanPrimaryAttack() then return end
+    self:SetNextPrimaryFire(CurTime() + 0.15)
+    self:EmitSound("Weapon_SMG1.Single")
+    self:ShootBullet(12, 1, 0.02)
+    self:TakePrimaryAmmo(1)
+end
+
+function SWEP:Reload()
+    self:DefaultReload(ACT_VM_RELOAD)
+end
+"#))),
+        1 if biped => Some(("lua/autorun", format!("player_manager.AddValidModel(\"{id}\", \"models/{rel}.mdl\")\n"))),
+        _ => None,
+    };
+    if let Some((folder, code)) = lua {
+        let dir = dest.join(folder);
+        at(fs::create_dir_all(&dir), "Не создаётся папка", &dir)?;
+        let file = dir.join(format!("{id}.lua"));
+        at(fs::write(&file, code), "Не записывается Lua", &file)?;
+    }
 
     let start = SystemTime::now() - Duration::from_secs(2);
     let out = at(Command::new(&tool).arg("-game").arg(&game).arg("-nop4").arg(&qc)
@@ -302,6 +370,8 @@ fn build(j: &Job) -> Res<String> {
 }
 
 struct App {
+    editor: editor::Editor,
+    editing: bool,
     job: Job,
     log: String,
     status: (String, egui::Color32),
@@ -406,6 +476,17 @@ impl eframe::App for App {
                 }
             }
         }
+        if self.editing {
+            if let Some(saved) = self.editor.show(ctx, &self.job.name) {
+                self.editing = false;
+                if let Some(path) = saved {
+                    self.pick_smd(path);
+                    (self.job.concave, self.job.fit, self.job.scale, self.job.kind) = (true, false, 1.0, 0);
+                    (self.job.offset, self.job.yaw) = ([0.0; 3], 0.0);
+                }
+            }
+            return;
+        }
         egui::TopBottomPanel::top("head").show(ctx, |ui| {
             ui.add_space(8.0);
             ui.label(egui::RichText::new("GMOD Model maker").size(22.0).strong().color(ACCENT));
@@ -442,6 +523,10 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if ui.button("Создать модель в редакторе").clicked() {
+                    self.editing = true;
+                }
+                ui.add_space(8.0);
                 section(ui, "Исходные файлы", |ui| {
                     egui::Grid::new("files").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
                         if row(ui, "Модель SMD", &mut self.job.smd) {
@@ -467,6 +552,29 @@ impl eframe::App for App {
                     });
                 });
                 let j = &mut self.job;
+                section(ui, "Тип модели и анимации", |ui| {
+                    const KINDS: [&str; 4] = ["Предмет", "Персонаж (рэгдолл)", "Анимированная модель / NPC", "Оружие"];
+                    egui::ComboBox::from_id_salt("kind").width(240.0).selected_text(KINDS[j.kind]).show_ui(ui, |ui| {
+                        for (i, label) in KINDS.iter().enumerate() {
+                            ui.selectable_value(&mut j.kind, i, *label);
+                        }
+                    });
+                    if j.kind != 0 {
+                        ui.horizontal(|ui| {
+                            if ui.button("Добавить анимации…").clicked() {
+                                if let Some(files) = rfd::FileDialog::new().add_filter("SMD", &["smd"]).pick_files() {
+                                    j.anims.extend(files.iter().map(|p| p.display().to_string()));
+                                }
+                            }
+                            if ui.button("Очистить").clicked() {
+                                j.anims.clear();
+                            }
+                        });
+                        for a in &j.anims {
+                            ui.weak(a);
+                        }
+                    }
+                });
                 section(ui, "Размещение в игре", |ui| {
                     egui::Grid::new("place").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                         ui.label("Папка в models/");
@@ -544,7 +652,7 @@ fn main() -> eframe::Result {
     };
     let mut job = Job {
         gmod: find_gmod(), smd: String::new(), phys: String::new(), texture: String::new(),
-        folder: "mymodels".into(), name: "model".into(), surface: "metal".into(), addon: "my_models".into(), to_addon: false, fit: false, fit_size: 72.0,
+        folder: "mymodels".into(), name: "model".into(), surface: "metal".into(), addon: "my_models".into(), to_addon: false, fit: false, fit_size: 72.0, kind: 0, anims: Vec::new(),
         offset: [0.0; 3], yaw: 0.0, scale: 1.0, mass: 50.0, concave: false,
     };
     if let Some(text) = config_path().and_then(|p| fs::read_to_string(p).ok()) {
@@ -566,7 +674,7 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let app = App { job, log: String::new(), status: ("Выберите SMD файл".into(), egui::Color32::GRAY), done: None, rx: None };
+    let app = App { editor: Default::default(), editing: false, job, log: String::new(), status: ("Выберите SMD файл".into(), egui::Color32::GRAY), done: None, rx: None };
     eframe::run_native("GMOD Model maker", options, Box::new(|cc| {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.style_mut(|s| {
