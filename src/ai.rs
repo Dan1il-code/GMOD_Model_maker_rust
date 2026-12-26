@@ -30,7 +30,7 @@ pub const CUSTOM: usize = 8;
 fn read(reply: Result<ureq::Response, ureq::Error>) -> Result<serde_json::Value, String> {
     let text = match reply {
         Ok(r) => r.into_string().map_err(|e| e.to_string())?,
-        Err(ureq::Error::Status(code, r)) => return Err(format!("Ошибка {code}: {}", r.into_string().unwrap_or_default())),
+        Err(ureq::Error::Status(code, r)) => return Err(trf!("Ошибка {code}: {}", "Error {code}: {}", r.into_string().unwrap_or_default())),
         Err(e) => return Err(e.to_string()),
     };
     serde_json::from_str(&text).map_err(|e| e.to_string())
@@ -90,7 +90,7 @@ fn request(provider: usize, base: &str, model: &str, key: &str, prompt: &str) ->
     };
     match reply {
         Ok(r) => Ok(r),
-        Err(ureq::Error::Status(code, r)) => Err(format!("Ошибка {code}: {}", r.into_string().unwrap_or_default())),
+        Err(ureq::Error::Status(code, r)) => Err(trf!("Ошибка {code}: {}", "Error {code}: {}", r.into_string().unwrap_or_default())),
         Err(e) => Err(e.to_string()),
     }
 }

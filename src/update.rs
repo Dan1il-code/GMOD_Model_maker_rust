@@ -24,7 +24,7 @@ fn install() -> Res<Option<String>> {
     let mut data = Vec::new();
     reply.into_reader().take(200 << 20).read_to_end(&mut data)?;
     if size.is_some_and(|n| n != data.len()) || !data.starts_with(b"MZ") {
-        return Err("файл скачался с ошибкой".into());
+        return Err(crate::lang::tr("файл скачался с ошибкой", "download was corrupted").into());
     }
     let file = std::env::temp_dir().join("gmm_update.exe");
     fs::write(&file, data)?;
@@ -38,9 +38,9 @@ pub fn start(ctx: eframe::egui::Context) -> mpsc::Receiver<(bool, String)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let message = match install() {
-            Ok(Some(v)) => (true, format!("Установлена версия {v}. Перезапустите программу.")),
-            Ok(None) => (false, format!("Версия {}", env!("CARGO_PKG_VERSION"))),
-            Err(e) => (false, format!("Обновление не проверено: {e}")),
+            Ok(Some(v)) => (true, trf!("Установлена версия {v}. Перезапустите программу.", "Version {v} installed. Restart the program.")),
+            Ok(None) => (false, trf!("Версия {}", "Version {}", env!("CARGO_PKG_VERSION"))),
+            Err(e) => (false, trf!("Обновление не проверено: {e}", "Could not check for updates: {e}")),
         };
         let _ = tx.send(message);
         ctx.request_repaint();

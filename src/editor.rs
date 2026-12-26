@@ -5,7 +5,7 @@ use crate::ai::{Event, CLAUDE, CUSTOM, OLLAMA, PROVIDERS};
 use std::time::Instant;
 
 type V = [f32; 3];
-const NAMES: [&str; 4] = ["Куб", "Цилиндр", "Конус", "Сфера"];
+fn names() -> [&'static str; 4] { [crate::lang::tr("Куб", "Cube"), crate::lang::tr("Цилиндр", "Cylinder"), crate::lang::tr("Конус", "Cone"), crate::lang::tr("Сфера", "Sphere")] }
 
 fn add(a: V, b: V) -> V { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
 fn sub(a: V, b: V) -> V { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
@@ -101,7 +101,7 @@ fn problems(parts: &[Part]) -> String {
 
 /// Разбирает JSON-ответ ИИ в фигуры.
 fn parse(text: &str) -> Result<Vec<Part>, String> {
-    let (a, b) = text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b).ok_or("В ответе нет списка фигур")?;
+    let (a, b) = text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b).ok_or(crate::lang::tr("В ответе нет списка фигур", "No list of shapes in the reply"))?;
     let list: Vec<serde_json::Value> = serde_json::from_str(&text[a..=b]).map_err(|e| e.to_string())?;
     let triple = |v: &serde_json::Value, d: f64| -> V { [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(d) as f32) };
     let parts: Vec<Part> = list.iter().filter_map(|item| {
@@ -115,7 +115,7 @@ fn parse(text: &str) -> Result<Vec<Part>, String> {
         })
     }).take(200).collect();
     if parts.is_empty() {
-        return Err("ИИ не вернул ни одной фигуры".into());
+        return Err(crate::lang::tr("ИИ не вернул ни одной фигуры", "The AI returned no shapes").into());
     }
     Ok(parts)
 }
@@ -130,6 +130,7 @@ fn load_key(provider: usize) -> String {
 }
 
 pub struct Editor {
+    paid: bool,
     provider: usize,
     url: String,
     model: String,
@@ -154,8 +155,8 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Editor { provider: CLAUDE, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, checks_left: 0, draft: Vec::new(),
-            key: load_key(CLAUDE),
+        Editor { paid: false, provider: OLLAMA, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, checks_left: 0, draft: Vec::new(),
+            key: load_key(OLLAMA),
             parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
     }
 }
@@ -167,14 +168,28 @@ impl Editor {
         self.poll(ctx);
         egui::SidePanel::right("parts").min_width(240.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("panel").show(ui, |ui| {
-            ui.heading("Редактор");
+            crate::lang::switch(ui);
+            ui.heading(crate::lang::tr("Редактор", "Editor"));
             egui::CollapsingHeader::new("AI Model Maker").default_open(true).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Например: деревянный стул"));
+                ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text(crate::lang::tr("Например: деревянный стул", "For example: a wooden chair")));
                 let mut refresh = false;
-                let old = self.provider;
-                egui::ComboBox::from_id_salt("provider").width(200.0).selected_text(PROVIDERS[old].0).show_ui(ui, |ui| {
-                    for (i, p) in PROVIDERS.iter().enumerate() {
-                        ui.selectable_value(&mut self.provider, i, p.0);
+                let (old, was_paid) = (self.provider, self.paid);
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.paid, false, crate::lang::tr("Бесплатные", "Free"));
+                    ui.radio_value(&mut self.paid, true, crate::lang::tr("Платные", "Paid"));
+                });
+                let list: &[usize] = if self.paid { &[0, 2, 3, 4, 8] } else { &[1, 4, 5, 6, 7, 8] };
+                if !list.contains(&self.provider) {
+                    self.provider = list[0];
+                }
+                if was_paid != self.paid {
+                    self.model.clear();
+                    self.models.clear();
+                }
+                let title = |i: usize| if i == CUSTOM { crate::lang::tr("Свой адрес", "Custom URL") } else { PROVIDERS[i].0 };
+                egui::ComboBox::from_id_salt("provider").width(200.0).selected_text(title(self.provider)).show_ui(ui, |ui| {
+                    for &i in list {
+                        ui.selectable_value(&mut self.provider, i, title(i));
                     }
                 });
                 if old != self.provider {
@@ -190,24 +205,27 @@ impl Editor {
                     ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("http://127.0.0.1:1234/v1"));
                 }
                 if self.provider != OLLAMA {
-                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("API-ключ"));
+                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text(crate::lang::tr("API-ключ", "API key")));
                 }
                 if self.provider != CLAUDE {
-                    ui.add(egui::TextEdit::singleline(&mut self.model).hint_text("Название модели"));
+                    ui.add(egui::TextEdit::singleline(&mut self.model).hint_text(crate::lang::tr("Название модели", "Model name")));
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("model").width(170.0).selected_text("Список моделей").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("model").width(170.0).selected_text(crate::lang::tr("Список моделей", "Model list")).show_ui(ui, |ui| {
                             for m in &self.models {
                                 ui.selectable_value(&mut self.model, m.clone(), m);
                             }
                         });
-                        refresh |= ui.button("⟳").on_hover_text("Загрузить список").clicked();
+                        refresh |= ui.button("⟳").on_hover_text(crate::lang::tr("Загрузить список", "Load list")).clicked();
                     });
                 }
                 let url = if self.provider == CUSTOM || !self.url.is_empty() { self.url.clone() } else { PROVIDERS[self.provider].2.into() };
                 if refresh {
                     match crate::ai::models(self.provider, &url, &self.key) {
-                        Ok(models) => {
-                            self.error = if models.is_empty() { "Список моделей пуст.".into() } else { String::new() };
+                        Ok(mut models) => {
+                            if self.provider == 4 {
+                                models.retain(|m| m.ends_with(":free") != self.paid);
+                            }
+                            self.error = if models.is_empty() { crate::lang::tr("Список моделей пуст.", "The model list is empty.").into() } else { String::new() };
                             if self.model.is_empty() && self.provider == OLLAMA {
                                 self.model = models.first().cloned().unwrap_or_default();
                             }
@@ -217,18 +235,18 @@ impl Editor {
                     }
                 }
                 let has_key = !self.key.trim().is_empty() || self.provider == OLLAMA || self.provider == CUSTOM;
-                let has_model = self.provider == CLAUDE || !self.model.trim().is_empty();
+                let has_model = self.provider == CLAUDE || (!self.model.trim().is_empty() && (self.paid || self.provider != 4 || self.model.trim().ends_with(":free")));
                 let ready = self.pending.is_none() && !self.prompt.trim().is_empty() && has_key && has_model && !url.is_empty();
                 ui.horizontal(|ui| {
-                    ui.label("Самопроверок:");
+                    ui.label(crate::lang::tr("Самопроверок:", "Self-checks:"));
                     ui.add(egui::DragValue::new(&mut self.checks).range(0..=3));
                 });
                 let mut request = None;
-                if ui.add_enabled(ready, egui::Button::new("Сгенерировать новую")).clicked() {
+                if ui.add_enabled(ready, egui::Button::new(crate::lang::tr("Сгенерировать новую", "Generate new"))).clicked() {
                     self.task = self.prompt.clone();
                     request = Some(self.prompt.clone());
                 }
-                if ui.add_enabled(ready && !self.parts.is_empty(), egui::Button::new("Изменить текущую")).on_hover_text("Например: покрась ножки в красный").clicked() {
+                if ui.add_enabled(ready && !self.parts.is_empty(), egui::Button::new(crate::lang::tr("Изменить текущую", "Change current"))).on_hover_text(crate::lang::tr("Например: покрась ножки в красный", "For example: paint the legs red")).clicked() {
                     self.task = self.prompt.clone();
                     request = Some(format!("Current model:\n{}\nChange request: {}\nReturn the full updated array, keep everything else as it is.",
                         to_json(&self.parts), self.prompt));
@@ -244,26 +262,26 @@ impl Editor {
                     self.op = None;
                     self.send(request, ui.ctx());
                 }
-                if self.pending.is_some() && ui.button("Отмена").clicked() {
+                if self.pending.is_some() && ui.button(crate::lang::tr("Отмена", "Cancel")).clicked() {
                     self.pending = None;
                     self.parts = if self.draft.is_empty() { self.previous.clone() } else { self.draft.clone() };
                 }
-                ui.weak("Другой ИИ-чат: скопируйте запрос в любой ИИ-чат и вставьте ответ сюда.");
-                if ui.button("Копировать запрос").clicked() {
+                ui.weak(crate::lang::tr("Другой ИИ-чат: скопируйте запрос в любой ИИ-чат и вставьте ответ сюда.", "Other AI chat: copy the prompt into any AI chat and paste the reply here."));
+                if ui.button(crate::lang::tr("Копировать запрос", "Copy prompt")).clicked() {
                     let text = format!("{}\n\n{}", crate::ai::SYSTEM, self.prompt);
                     ui.output_mut(|o| o.copied_text = text);
                 }
-                ui.add(egui::TextEdit::multiline(&mut self.answer).desired_rows(2).hint_text("Ответ ИИ (JSON)"));
-                if ui.button("Применить ответ").clicked() {
+                ui.add(egui::TextEdit::multiline(&mut self.answer).desired_rows(2).hint_text(crate::lang::tr("Ответ ИИ (JSON)", "AI reply (JSON)")));
+                if ui.button(crate::lang::tr("Применить ответ", "Apply reply")).clicked() {
                     self.apply(Ok(self.answer.clone()));
                 }
-                if self.pending.is_none() && !self.previous.is_empty() && ui.button("Вернуть прошлую модель").clicked() {
+                if self.pending.is_none() && !self.previous.is_empty() && ui.button(crate::lang::tr("Вернуть прошлую модель", "Restore previous model")).clicked() {
                     std::mem::swap(&mut self.parts, &mut self.previous);
                     self.selected = None;
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                for (kind, label) in NAMES.iter().enumerate() {
+                for (kind, label) in names().iter().enumerate() {
                     if ui.button(format!("+ {label}")).clicked() {
                         self.parts.push(Part { kind, pos: [0.0, 0.0, 16.0], size: [32.0; 3], rot: [0.0; 3], color: [160, 160, 170] });
                         self.selected = Some(self.parts.len() - 1);
@@ -273,13 +291,13 @@ impl Editor {
             ui.separator();
             egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                 for (i, p) in self.parts.iter().enumerate() {
-                    if ui.selectable_label(self.selected == Some(i), format!("{} {}", NAMES[p.kind], i + 1)).clicked() {
+                    if ui.selectable_label(self.selected == Some(i), format!("{} {}", names()[p.kind], i + 1)).clicked() {
                         self.selected = Some(i);
                     }
                 }
             });
             if let Some(p) = self.selected.and_then(|i| self.parts.get_mut(i)) {
-                for (label, values) in [("Позиция", &mut p.pos), ("Размер", &mut p.size), ("Поворот", &mut p.rot)] {
+                for (label, values) in [(crate::lang::tr("Позиция", "Position"), &mut p.pos), (crate::lang::tr("Размер", "Size"), &mut p.size), (crate::lang::tr("Поворот", "Rotation"), &mut p.rot)] {
                     ui.label(label);
                     ui.horizontal(|ui| {
                         for v in values {
@@ -291,14 +309,14 @@ impl Editor {
                 ui.color_edit_button_srgb(&mut p.color);
             }
             ui.separator();
-            ui.weak("G двигать, R вращать, S размер\nЩелчок: применить, Esc: отмена\nShift+D копия, Delete удалить\nПравая кнопка: камера, колесо: зум");
-            if ui.add_enabled(self.pending.is_none() && !self.parts.is_empty(), egui::Button::new("Готово, в компиляцию")).clicked() {
+            ui.weak(crate::lang::tr("G двигать, R вращать, S размер\nЩелчок: применить, Esc: отмена\nShift+D копия, Delete удалить\nПравая кнопка: камера, колесо: зум", "G move, R rotate, S scale\nClick: apply, Esc: cancel\nShift+D copy, Delete remove\nRight button: camera, wheel: zoom"));
+            if ui.add_enabled(self.pending.is_none() && !self.parts.is_empty(), egui::Button::new(crate::lang::tr("Готово, в компиляцию", "Done, send to compiler"))).clicked() {
                 match self.export(name) {
                     Ok(path) => result = Some(Some(path)),
                     Err(e) => self.error = e.to_string(),
                 }
             }
-            if ui.button("Назад").clicked() {
+            if ui.button(crate::lang::tr("Назад", "Back")).clicked() {
                 result = Some(None);
             }
             ui.label(&self.error);
@@ -342,7 +360,7 @@ impl Editor {
             self.pending = None;
             match end.and_then(|()| parse(&self.stream)) {
                 Ok(parts) => {
-                    self.error = format!("Готово: 100%, фигур: {}", parts.len());
+                    self.error = trf!("Готово: 100%, фигур: {}", "Done: 100%, shapes: {}", parts.len());
                     self.parts = parts;
                     if self.checks_left > 0 {
                         // показываем ИИ его же работу и найденные проблемы
@@ -370,14 +388,14 @@ impl Editor {
         let (value, text) = match total {
             Some(total) => {
                 let value = (done as f32 / total as f32).min(0.99);
-                (value, format!("{}% · фигур {done} из {total} · {secs} с", (value * 100.0) as u32))
+                (value, trf!("{}% · фигур {done} из {total} · {secs} с", "{}% · shapes {done} of {total} · {secs} s", (value * 100.0) as u32))
             }
-            None => (0.0, format!("ИИ думает… {secs} с")),
+            None => (0.0, trf!("ИИ думает… {secs} с", "AI is thinking… {secs} s")),
         };
-        let stage = if self.draft.is_empty() { "Создание" } else { "Самопроверка" };
+        let stage = if self.draft.is_empty() { crate::lang::tr("Создание", "Creating") } else { crate::lang::tr("Самопроверка", "Self-check") };
         ui.add(egui::ProgressBar::new(value).text(format!("{stage}: {text}")).animate(true));
         if let Some(part) = self.parts.last() {
-            ui.weak(format!("Добавлено: {}", NAMES[part.kind]));
+            ui.weak(trf!("Добавлено: {}", "Added: {}", names()[part.kind]));
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
@@ -503,7 +521,7 @@ impl Editor {
     /// SMD, коллизия из тех же выпуклых частей и по картинке на каждый цвет.
     fn export(&self, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let name = crate::clean(name);
-        let home = std::env::var_os("USERPROFILE").ok_or("Не найдена папка пользователя")?;
+        let home = std::env::var_os("USERPROFILE").ok_or(crate::lang::tr("Не найдена папка пользователя", "User folder not found"))?;
         let dir = PathBuf::from(home).join("Documents/GMODModelMaker").join(&name);
         fs::create_dir_all(&dir)?;
         let mut smd = String::from("version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\ntriangles\n");

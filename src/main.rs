@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[macro_use]
+mod lang;
 mod ai;
 mod editor;
 mod update;
@@ -58,7 +60,7 @@ fn image_named(dir: &Path, stem: &str) -> Option<PathBuf> {
 
 /// Масштаб, поворот вокруг Z и сдвиг. Возвращает имена материалов.
 fn transform(src: &str, dst: &Path, j: &Job, need_mesh: bool) -> Res<Vec<String>> {
-    let text = String::from_utf8_lossy(&at(fs::read(src), "Не читается SMD", Path::new(src))?).into_owned();
+    let text = String::from_utf8_lossy(&at(fs::read(src), crate::lang::tr("Не читается SMD", "Cannot read SMD"), Path::new(src))?).into_owned();
     let a = j.yaw.to_radians();
     let rot = |x: f64, y: f64| (x * a.cos() - y * a.sin(), x * a.sin() + y * a.cos());
     let place = |v: &[f64]| {
@@ -107,7 +109,7 @@ fn transform(src: &str, dst: &Path, j: &Job, need_mesh: bool) -> Res<Vec<String>
                     left = 3;
                 } else {
                     if p.len() < 9 {
-                        return Err(format!("Повреждённая строка вершины: {key}").into());
+                        return Err(trf!("Повреждённая строка вершины: {key}", "Damaged vertex line: {key}").into());
                     }
                     let v = nums(&p[1..7])?;
                     let (nx, ny) = rot(v[3], v[4]);
@@ -122,9 +124,9 @@ fn transform(src: &str, dst: &Path, j: &Job, need_mesh: bool) -> Res<Vec<String>
         out.push('\n');
     }
     if need_mesh && !has_mesh {
-        return Err("В SMD нет геометрии (блока triangles).".into());
+        return Err(crate::lang::tr("В SMD нет геометрии (блока triangles).", "The SMD has no geometry (no triangles block).").into());
     }
-    at(fs::write(dst, out), "Не записывается файл", dst)?;
+    at(fs::write(dst, out), crate::lang::tr("Не записывается файл", "Cannot write file"), dst)?;
     Ok(materials)
 }
 
@@ -176,12 +178,12 @@ fn output_root(j: &Job) -> PathBuf {
 
 /// Переносит файлы, имя которых начинается с prefix.
 fn move_files(from: &Path, to: &Path, prefix: &str) -> Res<()> {
-    at(fs::create_dir_all(to), "Не создаётся папка", to)?;
-    let entries: Vec<_> = at(fs::read_dir(from), "Не читается папка", from)?.flatten().collect();
+    at(fs::create_dir_all(to), crate::lang::tr("Не создаётся папка", "Cannot create folder"), to)?;
+    let entries: Vec<_> = at(fs::read_dir(from), crate::lang::tr("Не читается папка", "Cannot read folder"), from)?.flatten().collect();
     for e in entries {
         let n = e.file_name();
         if e.path().is_file() && n.to_string_lossy().to_lowercase().starts_with(prefix) {
-            at(fs::rename(e.path(), to.join(&n)), "Не перемещается файл (закройте игру)", &e.path())?;
+            at(fs::rename(e.path(), to.join(&n)), crate::lang::tr("Не перемещается файл (закройте игру)", "Cannot move file (close the game)"), &e.path())?;
         }
     }
     Ok(())
@@ -189,7 +191,7 @@ fn move_files(from: &Path, to: &Path, prefix: &str) -> Res<()> {
 
 /// Масштаб, при котором наибольшая сторона модели равна target.
 fn fit_scale(smd: &str, target: f64) -> Res<f64> {
-    let text = String::from_utf8_lossy(&at(fs::read(smd), "Не читается SMD", Path::new(smd))?).into_owned();
+    let text = String::from_utf8_lossy(&at(fs::read(smd), crate::lang::tr("Не читается SMD", "Cannot read SMD"), Path::new(smd))?).into_owned();
     let (mut min, mut max) = ([f64::MAX; 3], [f64::MIN; 3]);
     let (mut inside, mut left) = (false, 0);
     for line in text.lines().map(str::trim) {
@@ -214,7 +216,7 @@ fn fit_scale(smd: &str, target: f64) -> Res<f64> {
     }
     let size = (0..3).map(|i| max[i] - min[i]).fold(0.0, f64::max);
     if size <= 0.0 {
-        return Err("Не удалось определить размер модели.".into());
+        return Err(crate::lang::tr("Не удалось определить размер модели.", "Could not measure the model.").into());
     }
     Ok(target / size)
 }
@@ -234,19 +236,19 @@ fn activity(name: &str, kind: usize) -> String {
 fn split_mesh(work: &Path) -> Res<(String, usize)> {
     const TRIANGLES: usize = 10_000; // не больше 30 000 вершин в части
     let src = work.join("ref.smd");
-    let text = at(fs::read_to_string(&src), "Не читается SMD", &src)?;
-    let (head, tail) = text.split_once("triangles\n").ok_or("В SMD нет блока triangles")?;
+    let text = at(fs::read_to_string(&src), crate::lang::tr("Не читается SMD", "Cannot read SMD"), &src)?;
+    let (head, tail) = text.split_once("triangles\n").ok_or(crate::lang::tr("В SMD нет блока triangles", "The SMD has no triangles block"))?;
     let lines: Vec<&str> = tail.lines().take_while(|l| l.trim() != "end")
         .filter(|l| !l.trim().is_empty()).collect();
     let parts = lines.chunks(TRIANGLES * 4); // материал и три вершины
     let count = parts.len();
     if count > 32 {
-        return Err("Модель слишком подробная даже для деления. Уменьшите её в Blender (Decimate).".into());
+        return Err(crate::lang::tr("Модель слишком подробная даже для деления. Уменьшите её в Blender (Decimate).", "The model is too detailed even to split. Reduce it in Blender (Decimate).").into());
     }
     let mut bodies = String::new();
     for (i, part) in parts.enumerate() {
         let file = work.join(format!("ref_{i}.smd"));
-        at(fs::write(&file, format!("{head}triangles\n{}\nend\n", part.join("\n"))), "Не записывается часть", &file)?;
+        at(fs::write(&file, format!("{head}triangles\n{}\nend\n", part.join("\n"))), crate::lang::tr("Не записывается часть", "Cannot write part"), &file)?;
         bodies += &format!("$body \"part{i}\" \"ref_{i}.smd\"\n");
     }
     Ok((bodies, count))
@@ -261,31 +263,31 @@ fn build(j: &Job) -> Res<String> {
         j.scale = fit_scale(&j.smd, j.fit_size)?;
     }
     let j = &j;
-    for (what, p) in [("коллизии", &j.phys), ("текстуры", &j.texture)] {
+    for (what, p) in [(crate::lang::tr("коллизии", "collision"), &j.phys), (crate::lang::tr("текстуры", "texture"), &j.texture)] {
         if !p.is_empty() && !Path::new(p).is_file() {
-            return Err(format!("Файл {what} не найден: {p}\nОчистите поле или выберите файл заново.").into());
+            return Err(trf!("Файл {what} не найден: {p}\nОчистите поле или выберите файл заново.", "The {what} file was not found: {p}\nClear the field or choose the file again.").into());
         }
     }
     let root = Path::new(&j.gmod);
     let game = root.join("garrysmod");
     let tool = ["bin/studiomdl.exe", "bin/win64/studiomdl.exe"].iter()
         .map(|p| root.join(p)).find(|p| p.is_file())
-        .ok_or("Не найден studiomdl.exe. Укажите папку GarrysMod.")?;
+        .ok_or(crate::lang::tr("Не найден studiomdl.exe. Укажите папку GarrysMod.", "studiomdl.exe not found. Select the GarrysMod folder."))?;
     if !Path::new(&j.smd).is_file() {
-        return Err("Выберите SMD файл модели.".into());
+        return Err(crate::lang::tr("Выберите SMD файл модели.", "Choose the model SMD file.").into());
     }
-    let rel = rel_path(j).ok_or("Укажите папку и название модели.")?;
+    let rel = rel_path(j).ok_or(crate::lang::tr("Укажите папку и название модели.", "Enter the model folder and name."))?;
     if j.scale <= 0.0 || j.mass <= 0.0 {
-        return Err("Масштаб и масса должны быть больше нуля.".into());
+        return Err(crate::lang::tr("Масштаб и масса должны быть больше нуля.", "Scale and mass must be above zero.").into());
     }
     let work = game.join("modelsrc/gmodmodelmaker").join(&rel);
     if j.to_addon && clean(&j.addon).is_empty() {
-        return Err("Укажите название аддона.".into());
+        return Err(crate::lang::tr("Укажите название аддона.", "Enter the addon name.").into());
     }
     let dest = output_root(j);
     let mats = dest.join("materials/models").join(&rel);
-    at(fs::create_dir_all(&work), "Не создаётся папка", &work)?;
-    at(fs::create_dir_all(&mats), "Не создаётся папка", &mats)?;
+    at(fs::create_dir_all(&work), crate::lang::tr("Не создаётся папка", "Cannot create folder"), &work)?;
+    at(fs::create_dir_all(&mats), crate::lang::tr("Не создаётся папка", "Cannot create folder"), &mats)?;
     let old_mats = game.join("materials/models").join(&rel);
     if j.to_addon && old_mats.is_dir() {
         move_files(&old_mats, &mats, "")?;
@@ -302,13 +304,13 @@ fn build(j: &Job) -> Res<String> {
             .or_else(|| Some(PathBuf::from(&j.texture)).filter(|p| p.is_file()));
         let vmt = mats.join(format!("{m}.vmt"));
         let (base, alpha) = match source {
-            Some(s) => (format!("models/{rel}/{m}"), at(to_vtf(&s, &mats.join(format!("{m}.vtf"))), "Ошибка текстуры", &s)?),
+            Some(s) => (format!("models/{rel}/{m}"), at(to_vtf(&s, &mats.join(format!("{m}.vtf"))), crate::lang::tr("Ошибка текстуры", "Texture error"), &s)?),
             None if vmt.exists() => continue,
             None => ("models/debug/debugwhite".into(), false),
         };
         let extra = if alpha { "\t\"$alphatest\" \"1\"\n" } else { "" };
         at(fs::write(&vmt, format!(
-            "\"VertexLitGeneric\"\n{{\n\t\"$basetexture\" \"{base}\"\n\t\"$model\" \"1\"\n{extra}}}\n")), "Не записывается материал", &vmt)?;
+            "\"VertexLitGeneric\"\n{{\n\t\"$basetexture\" \"{base}\"\n\t\"$model\" \"1\"\n{extra}}}\n")), crate::lang::tr("Не записывается материал", "Cannot write material"), &vmt)?;
     }
 
     let concave = if j.concave { "\t$concave\n\t$maxconvexpieces 128\n" } else { "" };
@@ -339,7 +341,7 @@ fn build(j: &Job) -> Res<String> {
         format!("$collisionmodel \"phys.smd\"\n{{\n\t$mass {}\n{concave}}}\n", j.mass)
     };
     let qc = work.join("model.qc");
-    at(fs::write(&qc, text), "Не записывается QC", &qc)?;
+    at(fs::write(&qc, text), crate::lang::tr("Не записывается QC", "Cannot write QC"), &qc)?;
 
     // Lua: чтобы оружие и модель игрока появились в меню игры
     let id = format!("gmm_{}", clean(&rel));
@@ -369,30 +371,30 @@ end
     };
     if let Some((folder, code)) = lua {
         let dir = dest.join(folder);
-        at(fs::create_dir_all(&dir), "Не создаётся папка", &dir)?;
+        at(fs::create_dir_all(&dir), crate::lang::tr("Не создаётся папка", "Cannot create folder"), &dir)?;
         let file = dir.join(format!("{id}.lua"));
-        at(fs::write(&file, code), "Не записывается Lua", &file)?;
+        at(fs::write(&file, code), crate::lang::tr("Не записывается Lua", "Cannot write Lua"), &file)?;
     }
 
     let start = SystemTime::now() - Duration::from_secs(2);
     let run = || -> Res<(bool, String)> {
         let out = at(Command::new(&tool).arg("-game").arg(&game).arg("-nop4").arg(&qc)
-            .current_dir(&work).creation_flags(0x0800_0000).output(), "Не запускается studiomdl", &tool)?;
+            .current_dir(&work).creation_flags(0x0800_0000).output(), crate::lang::tr("Не запускается studiomdl", "Cannot run studiomdl"), &tool)?;
         let log = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         Ok((out.status.success(), log))
     };
     let (mut success, mut log) = run()?;
     if log.to_lowercase().contains("too many verts") {
         let (bodies, count) = split_mesh(&work)?;
-        let text = at(fs::read_to_string(&qc), "Не читается QC", &qc)?.replace("$body \"body\" \"ref.smd\"\n", &bodies);
-        at(fs::write(&qc, text), "Не записывается QC", &qc)?;
+        let text = at(fs::read_to_string(&qc), crate::lang::tr("Не читается QC", "Cannot read QC"), &qc)?.replace("$body \"body\" \"ref.smd\"\n", &bodies);
+        at(fs::write(&qc, text), crate::lang::tr("Не записывается QC", "Cannot write QC"), &qc)?;
         (success, log) = run()?;
-        log = format!("Вершин было слишком много: модель разделена на части ({count}) и собрана заново.\n{log}");
+        log = trf!("Вершин было слишком много: модель разделена на части ({count}) и собрана заново.\n{log}", "Too many vertices: the model was split into parts ({count}) and rebuilt.\n{log}");
     }
     let mdl = game.join("models").join(format!("{rel}.mdl"));
     let fresh = fs::metadata(&mdl).and_then(|m| m.modified()).map_or(false, |t| t >= start);
     if !success || !fresh {
-        return Err(format!("{log}\nМодель не создана.").into());
+        return Err(trf!("{log}\nМодель не создана.", "{log}\nThe model was not created.").into());
     }
     if j.to_addon {
         let target = dest.join("models").join(format!("{rel}.mdl"));
@@ -401,7 +403,7 @@ end
             move_files(from, to, &format!("{name}."))?;
         }
     }
-    Ok(format!("{log}\nМасштаб: {:.3}\nФайлы в: {}\nГОТОВО. Команда для консоли игры:\ngm_spawn models/{rel}.mdl", j.scale, dest.display()))
+    Ok(trf!("{log}\nМасштаб: {:.3}\nФайлы в: {}\nГОТОВО. Команда для консоли игры:\ngm_spawn models/{rel}.mdl", "{log}\nScale: {:.3}\nFiles in: {}\nDONE. Game console command:\ngm_spawn models/{rel}.mdl", j.scale, dest.display()))
 }
 
 struct App {
@@ -453,7 +455,7 @@ impl App {
         self.rx = Some(rx);
         self.done = None;
         self.log.clear();
-        self.status = ("Компиляция…".into(), ACCENT);
+        self.status = (crate::lang::tr("Компиляция…", "Compiling…").into(), ACCENT);
     }
 }
 
@@ -475,13 +477,13 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 fn row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
     ui.label(label);
     ui.add(egui::TextEdit::singleline(value).desired_width(400.0));
-    let clicked = ui.button("Обзор…").clicked();
+    let clicked = ui.button(crate::lang::tr("Обзор…", "Browse…")).clicked();
     if value.is_empty() {
         ui.weak("—");
     } else if Path::new(value.trim().trim_matches('"')).exists() {
         ui.colored_label(GREEN, "✔");
     } else {
-        ui.colored_label(RED, "✖").on_hover_text("Файл или папка не найдены");
+        ui.colored_label(RED, "✖").on_hover_text(crate::lang::tr("Файл или папка не найдены", "File or folder not found"));
     }
     ui.end_row();
     clicked
@@ -505,11 +507,11 @@ impl eframe::App for App {
                         let file = output_root(&self.job).join("models").join(format!("{rel}.mdl"));
                         (rel, file)
                     });
-                    self.status = ("Модель создана".into(), GREEN);
+                    self.status = (crate::lang::tr("Модель создана", "Model created").into(), GREEN);
                 }
                 Err(log) => {
                     self.log = log;
-                    self.status = ("Ошибка, подробности в журнале".into(), RED);
+                    self.status = (crate::lang::tr("Ошибка, подробности в журнале", "Error, see the log").into(), RED);
                 }
             }
         }
@@ -530,11 +532,12 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::top("head").show(ctx, |ui| {
             ui.add_space(8.0);
+            lang::switch(ui);
             ui.label(egui::RichText::new("GMOD Model maker").size(22.0).strong().color(ACCENT));
-            ui.weak("Компиляция SMD в модели Garry's Mod. Файл модели можно перетащить в окно.");
+            ui.weak(crate::lang::tr("Компиляция SMD в модели Garry's Mod. Файл модели можно перетащить в окно.", "Compiles SMD into Garry's Mod models. You can drop a model file into the window."));
             ui.horizontal(|ui| {
                 ui.weak(&self.version.1);
-                if self.version.0 && ui.button("Перезапустить").clicked() {
+                if self.version.0 && ui.button(crate::lang::tr("Перезапустить", "Restart")).clicked() {
                     if let Ok(exe) = std::env::current_exe() {
                         if Command::new(exe).spawn().is_ok() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -548,17 +551,17 @@ impl eframe::App for App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let ready = self.rx.is_none() && !self.job.smd.is_empty();
-                let button = egui::Button::new(egui::RichText::new("Создать модель").strong().color(egui::Color32::WHITE))
+                let button = egui::Button::new(egui::RichText::new(crate::lang::tr("Создать модель", "Create model")).strong().color(egui::Color32::WHITE))
                     .fill(egui::Color32::from_rgb(20, 110, 210))
                     .min_size(egui::vec2(180.0, 34.0));
                 if ui.add_enabled(ready, button).clicked() {
                     self.start(ctx);
                 }
                 if let Some((rel, file)) = &self.done {
-                    if ui.button("Копировать команду").clicked() {
+                    if ui.button(crate::lang::tr("Копировать команду", "Copy command")).clicked() {
                         ui.output_mut(|o| o.copied_text = format!("gm_spawn models/{rel}.mdl"));
                     }
-                    if ui.button("Открыть папку").clicked() {
+                    if ui.button(crate::lang::tr("Открыть папку", "Open folder")).clicked() {
                         let path = file.display().to_string().replace('/', "\\");
                         if let Some(dir) = Path::new(&path).parent() {
                             let _ = Command::new("explorer").arg(dir).spawn();
@@ -574,24 +577,24 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if ui.button("Создать модель в редакторе").clicked() {
+                if ui.button(crate::lang::tr("Создать модель в редакторе", "Create a model in the editor")).clicked() {
                     self.editing = true;
                 }
                 ui.add_space(8.0);
-                section(ui, "Исходные файлы", |ui| {
+                section(ui, crate::lang::tr("Исходные файлы", "Source files"), |ui| {
                     egui::Grid::new("files").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
-                        if row(ui, "Модель SMD", &mut self.job.smd) {
+                        if row(ui, crate::lang::tr("Модель SMD", "Model SMD"), &mut self.job.smd) {
                             if let Some(p) = browse("SMD", &["smd"]) {
                                 self.pick_smd(p);
                             }
                         }
-                        if row(ui, "Коллизия", &mut self.job.phys) {
+                        if row(ui, crate::lang::tr("Коллизия", "Collision"), &mut self.job.phys) {
                             if let Some(p) = browse("SMD", &["smd"]) {
                                 self.job.phys = p.display().to_string();
                             }
                         }
-                        if row(ui, "Текстура", &mut self.job.texture) {
-                            if let Some(p) = browse("Картинка", &IMAGES) {
+                        if row(ui, crate::lang::tr("Текстура", "Texture"), &mut self.job.texture) {
+                            if let Some(p) = browse(crate::lang::tr("Картинка", "Image"), &IMAGES) {
                                 self.job.texture = p.display().to_string();
                             }
                         }
@@ -603,21 +606,21 @@ impl eframe::App for App {
                     });
                 });
                 let j = &mut self.job;
-                section(ui, "Тип модели и анимации", |ui| {
-                    const KINDS: [&str; 4] = ["Предмет", "Персонаж (рэгдолл)", "Анимированная модель / NPC", "Оружие"];
-                    egui::ComboBox::from_id_salt("kind").width(240.0).selected_text(KINDS[j.kind]).show_ui(ui, |ui| {
-                        for (i, label) in KINDS.iter().enumerate() {
+                section(ui, crate::lang::tr("Тип модели и анимации", "Model type and animations"), |ui| {
+                    let kinds = [crate::lang::tr("Предмет", "Prop"), crate::lang::tr("Персонаж (рэгдолл)", "Character (ragdoll)"), crate::lang::tr("Анимированная модель / NPC", "Animated model / NPC"), crate::lang::tr("Оружие", "Weapon")];
+                    egui::ComboBox::from_id_salt("kind").width(240.0).selected_text(kinds[j.kind]).show_ui(ui, |ui| {
+                        for (i, label) in kinds.iter().enumerate() {
                             ui.selectable_value(&mut j.kind, i, *label);
                         }
                     });
                     if j.kind != 0 {
                         ui.horizontal(|ui| {
-                            if ui.button("Добавить анимации…").clicked() {
+                            if ui.button(crate::lang::tr("Добавить анимации…", "Add animations…")).clicked() {
                                 if let Some(files) = rfd::FileDialog::new().add_filter("SMD", &["smd"]).pick_files() {
                                     j.anims.extend(files.iter().map(|p| p.display().to_string()));
                                 }
                             }
-                            if ui.button("Очистить").clicked() {
+                            if ui.button(crate::lang::tr("Очистить", "Clear")).clicked() {
                                 j.anims.clear();
                             }
                         });
@@ -626,46 +629,46 @@ impl eframe::App for App {
                         }
                     }
                 });
-                section(ui, "Размещение в игре", |ui| {
+                section(ui, crate::lang::tr("Размещение в игре", "Placement in game"), |ui| {
                     egui::Grid::new("place").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.label("Папка в models/");
+                        ui.label(crate::lang::tr("Папка в models/", "Folder in models/"));
                         ui.text_edit_singleline(&mut j.folder);
                         ui.end_row();
-                        ui.label("Название");
+                        ui.label(crate::lang::tr("Название", "Name"));
                         ui.text_edit_singleline(&mut j.name);
                         ui.end_row();
                     });
                     if let Some(rel) = rel_path(j) {
-                        ui.weak(format!("Итоговый путь: models/{rel}.mdl"));
+                        ui.weak(trf!("Итоговый путь: models/{rel}.mdl", "Final path: models/{rel}.mdl"));
                     }
-                    ui.checkbox(&mut j.to_addon, "Сразу переместить в addons");
+                    ui.checkbox(&mut j.to_addon, crate::lang::tr("Сразу переместить в addons", "Move to addons right away"));
                     if j.to_addon {
                         ui.horizontal(|ui| {
-                            ui.label("Название аддона");
+                            ui.label(crate::lang::tr("Название аддона", "Addon name"));
                             ui.text_edit_singleline(&mut j.addon);
                         });
-                        ui.weak(format!("Папка: garrysmod/addons/{}", clean(&j.addon)));
+                        ui.weak(trf!("Папка: garrysmod/addons/{}", "Folder: garrysmod/addons/{}", clean(&j.addon)));
                     }
                 });
-                section(ui, "Геометрия и физика", |ui| {
+                section(ui, crate::lang::tr("Геометрия и физика", "Geometry and physics"), |ui| {
                     egui::Grid::new("shape").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.label("Сдвиг X / Y / Z");
+                        ui.label(crate::lang::tr("Сдвиг X / Y / Z", "Offset X / Y / Z"));
                         ui.horizontal(|ui| {
                             for v in &mut j.offset {
                                 ui.add(egui::DragValue::new(v));
                             }
                         });
                         ui.end_row();
-                        ui.label("Поворот");
+                        ui.label(crate::lang::tr("Поворот", "Rotation"));
                         ui.add(egui::DragValue::new(&mut j.yaw).suffix("°"));
                         ui.end_row();
-                        ui.label("Масштаб");
+                        ui.label(crate::lang::tr("Масштаб", "Scale"));
                         ui.add_enabled(!j.fit, egui::DragValue::new(&mut j.scale).speed(0.05).range(0.01..=1000.0));
                         ui.end_row();
-                        ui.label("Масса");
-                        ui.add(egui::DragValue::new(&mut j.mass).range(1.0..=50000.0).suffix(" кг"));
+                        ui.label(crate::lang::tr("Масса", "Mass"));
+                        ui.add(egui::DragValue::new(&mut j.mass).range(1.0..=50000.0).suffix(crate::lang::tr(" кг", " kg")));
                         ui.end_row();
-                        ui.label("Материал физики");
+                        ui.label(crate::lang::tr("Материал физики", "Physics material"));
                         egui::ComboBox::from_id_salt("surface").selected_text(j.surface.clone()).show_ui(ui, |ui| {
                             for s in ["metal", "wood", "plastic", "concrete", "glass", "rubber", "flesh"] {
                                 ui.selectable_value(&mut j.surface, s.to_string(), s);
@@ -673,20 +676,20 @@ impl eframe::App for App {
                         });
                         ui.end_row();
                     });
-                    ui.checkbox(&mut j.fit, "Подходящий размер для модели");
+                    ui.checkbox(&mut j.fit, crate::lang::tr("Подходящий размер для модели", "Fit the model to a suitable size"));
                     if j.fit {
                         ui.horizontal(|ui| {
-                            ui.label("Наибольшая сторона");
-                            ui.add(egui::DragValue::new(&mut j.fit_size).range(1.0..=4096.0).suffix(" ед."));
-                            ui.weak("рост игрока — 72 ед.");
+                            ui.label(crate::lang::tr("Наибольшая сторона", "Longest side"));
+                            ui.add(egui::DragValue::new(&mut j.fit_size).range(1.0..=4096.0).suffix(crate::lang::tr(" ед.", " units")));
+                            ui.weak(crate::lang::tr("рост игрока — 72 ед.", "player height is 72 units"));
                         });
                     }
-                    ui.checkbox(&mut j.concave, "Вогнутая коллизия");
-                    if ui.button("Сбросить сдвиг, поворот и масштаб").clicked() {
+                    ui.checkbox(&mut j.concave, crate::lang::tr("Вогнутая коллизия", "Concave collision"));
+                    if ui.button(crate::lang::tr("Сбросить сдвиг, поворот и масштаб", "Reset offset, rotation and scale")).clicked() {
                         (j.offset, j.yaw, j.scale) = ([0.0; 3], 0.0, 1.0);
                     }
                 });
-                egui::CollapsingHeader::new("Журнал компиляции").default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(crate::lang::tr("Журнал компиляции", "Compile log")).default_open(true).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.log.as_str())
                         .font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                 });
@@ -696,6 +699,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    lang::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([700.0, 780.0]).with_min_inner_size([640.0, 500.0]),
@@ -725,7 +729,7 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let app = App { editor: Default::default(), editing: false, updates: None, version: (false, "Проверка обновлений…".into()), job, log: String::new(), status: ("Выберите SMD файл".into(), egui::Color32::GRAY), done: None, rx: None };
+    let app = App { editor: Default::default(), editing: false, updates: None, version: (false, crate::lang::tr("Проверка обновлений…", "Checking for updates…").into()), job, log: String::new(), status: (crate::lang::tr("Выберите SMD файл", "Choose an SMD file").into(), egui::Color32::GRAY), done: None, rx: None };
     eframe::run_native("GMOD Model maker", options, Box::new(|cc| {
         let mut app = app;
         app.updates = Some(update::start(cc.egui_ctx.clone()));
