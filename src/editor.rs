@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, Key, PointerButton, Pos2, Shape, Stroke};
 use std::{f32::consts::PI, fs, path::PathBuf};
 use crate::ai::{Event, CLAUDE, CUSTOM, OLLAMA, PROVIDERS};
 use std::time::Instant;
+use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}};
 
 type V = [f32; 3];
 fn names() -> [&'static str; 4] { [crate::lang::tr("Куб", "Cube"), crate::lang::tr("Цилиндр", "Cylinder"), crate::lang::tr("Конус", "Cone"), crate::lang::tr("Сфера", "Sphere")] }
@@ -15,7 +16,7 @@ fn cross(a: V, b: V) -> V { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2
 fn unit(a: V) -> V { mul(a, 1.0 / dot(a, a).sqrt().max(1e-9)) }
 
 #[derive(Clone)]
-struct Part { kind: usize, pos: V, size: V, rot: V, color: [u8; 3] }
+struct Part { kind: usize, pos: V, size: V, rot: V, color: [u8; 3], tex: Tex }
 
 impl Part {
     /// Треугольники (против часовой стрелки снаружи): все фигуры строятся вращением профиля.
@@ -65,12 +66,56 @@ fn rgb(c: V) -> [u8; 3] {
 }
 
 fn to_json(parts: &[Part]) -> String {
-    let list: Vec<_> = parts.iter().map(|p| serde_json::json!({
-        "kind": (["cube", "cylinder", "cone", "sphere"][p.kind]), "pos": p.pos, "size": p.size,
-        "rot": p.rot, "color": p.color, "total": parts.len()
-    })).collect();
+    let list: Vec<_> = parts.iter().map(|p| {
+        let mut item = serde_json::json!({
+            "kind": (["cube", "cylinder", "cone", "sphere"][p.kind]), "pos": p.pos, "size": p.size,
+            "rot": p.rot, "color": p.color, "total": parts.len()
+        });
+        if let Some((rows, color2)) = &p.tex {
+            item["tex"] = serde_json::json!(rows);
+            item["color2"] = serde_json::json!(color2);
+        }
+        item
+    }).collect();
     serde_json::Value::from(list).to_string()
 }
+
+/// Узор строками из '0' и '1' и второй цвет.
+type Tex = Option<(Vec<String>, [u8; 3])>;
+
+/// Плоская развёртка: текстура повторяется каждые 32 единицы.
+fn uv(p: V, n: V) -> (f32, f32) {
+    let a = n.map(f32::abs);
+    let (u, v) = if a[2] >= a[0] && a[2] >= a[1] { (p[0], p[1]) } else if a[0] >= a[1] { (p[1], p[2]) } else { (p[0], p[2]) };
+    (u / 32.0, v / 32.0)
+}
+
+impl Part {
+    fn material(&self) -> String {
+        let [r, g, b] = self.color;
+        let base = format!("mm_{r:02x}{g:02x}{b:02x}");
+        match &self.tex {
+            None => base,
+            Some(tex) => {
+                let mut hasher = DefaultHasher::new();
+                tex.hash(&mut hasher);
+                format!("{base}_{:x}", hasher.finish() as u32)
+            }
+        }
+    }
+
+    fn pixels(&self) -> Option<image::RgbaImage> {
+        let (rows, color2) = self.tex.as_ref()?;
+        Some(image::RgbaImage::from_fn(64, 64, |x, y| {
+            let row = rows[y as usize * rows.len() / 64].as_bytes();
+            let [r, g, b] = if row[x as usize * row.len() / 64] == b'1' { *color2 } else { self.color };
+            image::Rgba([r, g, b, 255])
+        }))
+    }
+}
+
+/// (меньше всего фигур, больше всего, самопроверок)
+const QUALITY: [(u32, u32, u8); 4] = [(5, 15, 0), (10, 40, 1), (25, 80, 2), (40, 150, 3)];
 
 /// Что видно без глаз: висящие, слишком тонкие и почти чёрные части.
 fn problems(parts: &[Part]) -> String {
@@ -112,6 +157,9 @@ fn parse(text: &str) -> Result<Vec<Part>, String> {
             size: triple(&item["size"], 16.0).map(|v| v.abs().clamp(0.5, 2000.0)),
             rot: triple(&item["rot"], 0.0),
             color: rgb(triple(&item["color"], 160.0)),
+            tex: item["tex"].as_array().map(|rows| rows.iter().filter_map(|r| r.as_str()).filter(|r| !r.is_empty())
+                    .take(16).map(String::from).collect::<Vec<_>>())
+                .filter(|rows| !rows.is_empty()).map(|rows| (rows, rgb(triple(&item["color2"], 60.0)))),
         })
     }).take(200).collect();
     if parts.is_empty() {
@@ -144,6 +192,10 @@ pub struct Editor {
     started: Instant,
     task: String,
     checks: u8,
+    quality: usize,
+    textures: bool,
+    image: Option<(String, String)>,
+    cache: HashMap<String, egui::TextureHandle>,
     checks_left: u8,
     draft: Vec<Part>,
     parts: Vec<Part>,
@@ -155,7 +207,7 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Editor { paid: false, provider: OLLAMA, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, checks_left: 0, draft: Vec::new(),
+        Editor { paid: false, provider: OLLAMA, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, quality: 1, textures: true, image: None, cache: HashMap::new(), checks_left: 0, draft: Vec::new(),
             key: load_key(OLLAMA),
             parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
     }
@@ -236,11 +288,35 @@ impl Editor {
                 }
                 let has_key = !self.key.trim().is_empty() || self.provider == OLLAMA || self.provider == CUSTOM;
                 let has_model = self.provider == CLAUDE || (!self.model.trim().is_empty() && (self.paid || self.provider != 4 || self.model.trim().ends_with(":free")));
-                let ready = self.pending.is_none() && !self.prompt.trim().is_empty() && has_key && has_model && !url.is_empty();
+                let ready = self.pending.is_none() && (!self.prompt.trim().is_empty() || self.image.is_some()) && has_key && has_model && !url.is_empty();
                 ui.horizontal(|ui| {
-                    ui.label(crate::lang::tr("Самопроверок:", "Self-checks:"));
-                    ui.add(egui::DragValue::new(&mut self.checks).range(0..=3));
+                    ui.label(crate::lang::tr("Качество:", "Quality:"));
+                    let names = [crate::lang::tr("Быстро", "Fast"), crate::lang::tr("Стандартно", "Standard"),
+                        crate::lang::tr("Долго", "Long"), crate::lang::tr("Качественно", "Best quality")];
+                    egui::ComboBox::from_id_salt("quality").selected_text(names[self.quality]).show_ui(ui, |ui| {
+                        for (i, label) in names.iter().enumerate() {
+                            ui.selectable_value(&mut self.quality, i, *label);
+                        }
+                    });
                 });
+                ui.checkbox(&mut self.textures, crate::lang::tr("ИИ делает текстуры", "AI makes textures"));
+                ui.horizontal(|ui| {
+                    if ui.button(crate::lang::tr("Прикрепить картинку…", "Attach image…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "bmp"]).pick_file() {
+                            match crate::ai::encode(&p) {
+                                Ok(data) => self.image = Some((p.display().to_string(), data)),
+                                Err(e) => self.error = e,
+                            }
+                        }
+                    }
+                    if self.image.is_some() && ui.button("✖").clicked() {
+                        self.image = None;
+                    }
+                });
+                if let Some((name, _)) = &self.image {
+                    ui.weak(name);
+                    ui.weak(crate::lang::tr("Нужна vision-модель (VL).", "A vision (VL) model is required."));
+                }
                 let mut request = None;
                 if ui.add_enabled(ready, egui::Button::new(crate::lang::tr("Сгенерировать новую", "Generate new"))).clicked() {
                     self.task = self.prompt.clone();
@@ -257,6 +333,7 @@ impl Editor {
                     }
                     self.previous = std::mem::take(&mut self.parts);
                     self.draft.clear();
+                    self.checks = QUALITY[self.quality].2;
                     self.checks_left = self.checks;
                     self.selected = None;
                     self.op = None;
@@ -283,7 +360,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 for (kind, label) in names().iter().enumerate() {
                     if ui.button(format!("+ {label}")).clicked() {
-                        self.parts.push(Part { kind, pos: [0.0, 0.0, 16.0], size: [32.0; 3], rot: [0.0; 3], color: [160, 160, 170] });
+                        self.parts.push(Part { kind, pos: [0.0, 0.0, 16.0], size: [32.0; 3], rot: [0.0; 3], color: [160, 160, 170], tex: None });
                         self.selected = Some(self.parts.len() - 1);
                     }
                 }
@@ -337,8 +414,16 @@ impl Editor {
         self.stream.clear();
         self.error.clear();
         self.started = Instant::now();
+        let (low, high, _) = QUALITY[self.quality];
+        let mut request = format!("{request}\nUse {low} to {high} parts.");
+        if self.textures {
+            request += " Texture the parts where it helps: add \"color2\":[r,g,b] and \"tex\": 8 to 16 equal-length strings of '0' (color) and '1' (color2) drawing wood grain, bricks, fabric, buttons and so on. A texture repeats every 32 units.";
+        }
+        if self.image.is_some() {
+            request += " Recreate the object shown in the attached image.";
+        }
         self.pending = Some(crate::ai::ask(self.provider, url, self.model.trim().to_string(),
-            self.key.clone(), request, ctx.clone()));
+            self.key.clone(), request, self.image.as_ref().map(|i| i.1.clone()), ctx.clone()));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -484,8 +569,20 @@ impl Editor {
                 }
             }
         }
-        let mut faces: Vec<(f32, Vec<Pos2>, Color32, usize)> = Vec::new();
+        let mut faces: Vec<(f32, Vec<Pos2>, Color32, usize, Option<(egui::TextureId, [Pos2; 3])>)> = Vec::new();
         for (i, part) in self.parts.iter().enumerate() {
+            let texture = part.tex.is_some().then(|| {
+                let key = part.material();
+                self.cache.entry(key.clone()).or_insert_with(|| {
+                    let pixels = part.pixels().unwrap_or_else(|| image::RgbaImage::new(64, 64));
+                    let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], pixels.as_raw());
+                    ctx.load_texture(key, image, egui::TextureOptions {
+                        magnification: egui::TextureFilter::Nearest,
+                        wrap_mode: egui::TextureWrapMode::Repeat,
+                        ..Default::default()
+                    })
+                }).id()
+            });
             for t in part.triangles() {
                 let normal = unit(cross(sub(t[1], t[0]), sub(t[2], t[0])));
                 if dot(normal, sub(t[0], eye)) >= 0.0 {
@@ -496,7 +593,12 @@ impl Editor {
                     let light = 0.45 + 0.55 * dot(normal, unit([0.4, -0.5, 0.8])).max(0.0);
                     let [r, g, b] = part.color.map(|c| (c as f32 * light) as u8);
                     let depth = dot(sub(mul(add(add(t[0], t[1]), t[2]), 1.0 / 3.0), eye), forward);
-                    faces.push((depth, points, Color32::from_rgb(r, g, b), i));
+                    let mapped = texture.map(|id| (id, t.map(|p| {
+                        let (u, v) = uv(p, normal);
+                        egui::pos2(u, v)
+                    })));
+                    let color = if mapped.is_some() { Color32::from_gray((light * 255.0) as u8) } else { Color32::from_rgb(r, g, b) };
+                    faces.push((depth, points, color, i, mapped));
                 }
             }
         }
@@ -505,7 +607,7 @@ impl Editor {
         if click.is_some() {
             self.selected = None;
         }
-        for (_, points, color, i) in faces {
+        for (_, points, color, i, mapped) in faces {
             if let Some(m) = click {
                 let side = |a: Pos2, b: Pos2| (b - a).x * (m - a).y - (b - a).y * (m - a).x;
                 let s = [side(points[0], points[1]), side(points[1], points[2]), side(points[2], points[0])];
@@ -514,7 +616,17 @@ impl Editor {
                 }
             }
             let stroke = if self.selected == Some(i) { Stroke::new(1.0, Color32::from_rgb(255, 160, 40)) } else { Stroke::NONE };
-            painter.add(Shape::convex_polygon(points, color, stroke));
+            if let Some((id, uvs)) = mapped {
+                let mut mesh = egui::Mesh::with_texture(id);
+                for k in 0..3 {
+                    mesh.vertices.push(egui::epaint::Vertex { pos: points[k], uv: uvs[k], color });
+                }
+                mesh.add_triangle(0, 1, 2);
+                painter.add(Shape::mesh(mesh));
+                painter.add(Shape::closed_line(points, stroke));
+            } else {
+                painter.add(Shape::convex_polygon(points, color, stroke));
+            }
         }
     }
 
@@ -526,14 +638,16 @@ impl Editor {
         fs::create_dir_all(&dir)?;
         let mut smd = String::from("version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\ntriangles\n");
         for part in &self.parts {
+            let material = part.material();
             let [r, g, b] = part.color;
-            let material = format!("mm_{r:02x}{g:02x}{b:02x}");
-            image::RgbaImage::from_pixel(4, 4, image::Rgba([r, g, b, 255])).save(dir.join(format!("{material}.png")))?;
+            part.pixels().unwrap_or_else(|| image::RgbaImage::from_pixel(4, 4, image::Rgba([r, g, b, 255])))
+                .save(dir.join(format!("{material}.png")))?;
             for t in part.triangles() {
                 let n = unit(cross(sub(t[1], t[0]), sub(t[2], t[0])));
                 smd += &format!("{material}\n");
                 for p in t {
-                    smd += &format!("0 {} {} {} {} {} {} 0 0\n", p[0], p[1], p[2], n[0], n[1], n[2]);
+                    let (u, v) = uv(p, n);
+                    smd += &format!("0 {} {} {} {} {} {} {u} {v}\n", p[0], p[1], p[2], n[0], n[1], n[2]);
                 }
             }
         }

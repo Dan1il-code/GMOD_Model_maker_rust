@@ -1,11 +1,12 @@
 //! AI Model Maker: описание словами -> список фигур (Claude, Ollama и OpenAI-совместимые API).
+use base64::Engine;
 use eframe::egui;
 use std::{io::{BufRead, BufReader}, sync::mpsc, thread, time::Duration};
 
 pub const SYSTEM: &str = "You design low-poly models for Garry's Mod from primitives. Reply with ONLY a JSON array, no prose. \
 Each item: {\"kind\":\"cube\"|\"cylinder\"|\"cone\"|\"sphere\",\"pos\":[x,y,z] (center),\"size\":[x,y,z] (full extents),\
 \"rot\":[x,y,z] (degrees),\"color\":[r,g,b]}. Z is up, the ground is z=0, units are Hammer units (a player is 72 tall). \
-Every item also has \"total\": how many items the whole array will have. Use 5 to 60 parts that touch or overlap so nothing floats. Colors are integers 0-255, choose realistic ones and never pure black.\n\
+Every item also has \"total\": how many items the whole array will have. Use parts that touch or overlap so nothing floats. Colors are integers 0-255, choose realistic ones and never pure black.\n\
 Example, a chair: [{\"kind\":\"cube\",\"pos\":[0,0,18],\"size\":[20,20,3],\"rot\":[0,0,0],\"color\":[150,100,55],\"total\":6},\
 {\"kind\":\"cube\",\"pos\":[8,8,8.5],\"size\":[3,3,17],\"rot\":[0,0,0],\"color\":[120,80,45],\"total\":6},\
 (three more legs at [-8,8,8.5], [8,-8,8.5], [-8,-8,8.5]),\
@@ -57,14 +58,36 @@ pub fn models(provider: usize, base: &str, key: &str) -> Result<Vec<String>, Str
 }
 
 /// Отправляет запрос с потоковым ответом.
-fn request(provider: usize, base: &str, model: &str, key: &str, prompt: &str) -> Result<ureq::Response, String> {
+/// Картинка для vision-моделей: уменьшенный JPEG в base64.
+pub fn encode(path: &std::path::Path) -> Result<String, String> {
+    let mut img = image::open(path).map_err(|e| e.to_string())?;
+    if img.width() > 1024 || img.height() > 1024 {
+        img = img.thumbnail(1024, 1024);
+    }
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner()))
+}
+
+fn request(provider: usize, base: &str, model: &str, key: &str, prompt: &str, image: Option<&str>) -> Result<ureq::Response, String> {
     let base = base.trim().trim_end_matches('/');
     let post = |path: &str| ureq::post(&format!("{base}{path}")).set("content-type", "application/json")
         .timeout(Duration::from_secs(900));
-    let messages = serde_json::json!([{ "role": "system", "content": SYSTEM }, { "role": "user", "content": prompt }]);
+    // каждый API принимает картинку по-своему
+    let user = match image {
+        None => serde_json::json!({ "role": "user", "content": prompt }),
+        Some(data) if provider == CLAUDE => serde_json::json!({ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": data } },
+            { "type": "text", "text": prompt }] }),
+        Some(data) if provider == OLLAMA => serde_json::json!({ "role": "user", "content": prompt, "images": [data] }),
+        Some(data) => serde_json::json!({ "role": "user", "content": [
+            { "type": "text", "text": prompt },
+            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{data}") } }] }),
+    };
+    let messages = serde_json::json!([{ "role": "system", "content": SYSTEM }, user.clone()]);
     let reply = if provider == CLAUDE {
-        let body = serde_json::json!({ "model": "claude-sonnet-5-6", "max_tokens": 16000, "system": SYSTEM, "stream": true,
-            "messages": [{ "role": "user", "content": prompt }] });
+        let body = serde_json::json!({ "model": "claude-sonnet-5-6", "max_tokens": 32000, "system": SYSTEM, "stream": true,
+            "messages": [user] });
         post("/messages").set("x-api-key", key.trim()).set("anthropic-version", "2023-06-01")
             .send_string(&body.to_string())
     } else if provider == OLLAMA {
@@ -74,11 +97,12 @@ fn request(provider: usize, base: &str, model: &str, key: &str, prompt: &str) ->
             "type": "object",
             "properties": {
                 "kind": { "type": "string", "enum": ["cube", "cylinder", "cone", "sphere"] },
-                "pos": vec3, "size": vec3, "rot": vec3, "color": vec3, "total": { "type": "integer" }
+                "pos": vec3, "size": vec3, "rot": vec3, "color": vec3, "total": { "type": "integer" }, "color2": vec3,
+            "tex": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["kind", "pos", "size", "rot", "color", "total"]
         }});
-        let body = serde_json::json!({ "model": model, "stream": true, "format": schema, "messages": messages, "options": { "num_ctx": 8192 } });
+        let body = serde_json::json!({ "model": model, "stream": true, "format": schema, "messages": messages, "options": { "num_ctx": 16384 } });
         post("/api/chat").send_string(&body.to_string())
     } else {
         let body = serde_json::json!({ "model": model, "messages": messages, "stream": true });
@@ -119,11 +143,12 @@ fn stream(reply: ureq::Response, tx: &mpsc::Sender<Event>, ctx: &egui::Context) 
     Ok(())
 }
 
-pub fn ask(provider: usize, base: String, model: String, key: String, prompt: String, ctx: egui::Context)
+pub fn ask(provider: usize, base: String, model: String, key: String, prompt: String, image: Option<String>,
+    ctx: egui::Context)
     -> mpsc::Receiver<Event> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = request(provider, &base, &model, &key, &prompt).and_then(|r| stream(r, &tx, &ctx));
+        let result = request(provider, &base, &model, &key, &prompt, image.as_deref()).and_then(|r| stream(r, &tx, &ctx));
         let _ = tx.send(match result {
             Ok(()) => Event::Done,
             Err(e) => Event::Fail(e),
