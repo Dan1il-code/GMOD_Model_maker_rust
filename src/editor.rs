@@ -192,6 +192,7 @@ pub struct Editor {
     started: Instant,
     task: String,
     checks: u8,
+    saved: String,
     quality: usize,
     textures: bool,
     image: Option<(String, String)>,
@@ -207,7 +208,7 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Editor { paid: false, provider: OLLAMA, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), checks: 1, quality: 1, textures: true, image: None, cache: HashMap::new(), checks_left: 0, draft: Vec::new(),
+        Editor { paid: false, provider: OLLAMA, url: String::new(), model: String::new(), models: Vec::new(), prompt: String::new(), answer: String::new(), previous: Vec::new(), pending: None, stream: String::new(), started: Instant::now(), task: String::new(), saved: String::new(), checks: 1, quality: 1, textures: true, image: None, cache: HashMap::new(), checks_left: 0, draft: Vec::new(),
             key: load_key(OLLAMA),
             parts: Vec::new(), selected: None, yaw: -0.9, pitch: 0.5, dist: 200.0, op: None, error: String::new() }
     }
@@ -405,10 +406,45 @@ impl Editor {
             }
             self.viewport(ui);
         });
+        self.persist(ctx);
         result
     }
 
     /// Забирает новые куски ответа и достраивает модель из готовых фигур.
+    /// Редактор с тем, что было в прошлый раз.
+    pub fn load() -> Self {
+        let mut editor = Self::default();
+        let Some(v) = crate::data::get("editor").and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+            return editor;
+        };
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_string();
+        editor.parts = parse(&text("parts")).unwrap_or_default();
+        editor.provider = (v["provider"].as_u64().unwrap_or(OLLAMA as u64) as usize).min(PROVIDERS.len() - 1);
+        editor.paid = v["paid"].as_bool().unwrap_or(false);
+        editor.quality = (v["quality"].as_u64().unwrap_or(1) as usize).min(3);
+        editor.textures = v["textures"].as_bool().unwrap_or(true);
+        editor.model = text("model");
+        editor.url = text("url");
+        editor.prompt = text("prompt");
+        editor.key = load_key(editor.provider);
+        editor
+    }
+
+    /// Сохраняет изменения, когда мышь отпущена и ИИ не работает.
+    fn persist(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let snapshot = serde_json::json!({
+            "parts": to_json(&self.parts), "provider": self.provider, "paid": self.paid, "model": self.model,
+            "url": self.url, "quality": self.quality, "textures": self.textures, "prompt": self.prompt
+        }).to_string();
+        if snapshot != self.saved {
+            crate::data::set("editor", snapshot.clone());
+            self.saved = snapshot;
+        }
+    }
+
     fn send(&mut self, request: String, ctx: &egui::Context) {
         let url = if self.url.is_empty() { PROVIDERS[self.provider].2.into() } else { self.url.clone() };
         self.stream.clear();

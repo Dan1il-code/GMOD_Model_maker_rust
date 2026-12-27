@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #[macro_use]
 mod lang;
+mod data;
 mod ai;
 mod editor;
 mod update;
@@ -443,8 +444,8 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         let j = &self.job;
-        if let Some(cfg) = config_path() {
-            let _ = fs::write(cfg, format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", j.gmod, j.folder, j.surface, j.mass, j.addon, j.to_addon, j.fit, j.fit_size));
+        {
+            data::set("settings", format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", j.gmod, j.folder, j.surface, j.mass, j.addon, j.to_addon, j.fit, j.fit_size));
         }
         let (tx, rx) = mpsc::channel();
         let (job, ctx) = (j.clone(), ctx.clone());
@@ -710,7 +711,7 @@ fn main() -> eframe::Result {
         folder: "mymodels".into(), name: "model".into(), surface: "metal".into(), addon: "my_models".into(), to_addon: false, fit: false, fit_size: 72.0, kind: 0, anims: Vec::new(),
         offset: [0.0; 3], yaw: 0.0, scale: 1.0, mass: 50.0, concave: false,
     };
-    if let Some(text) = config_path().and_then(|p| fs::read_to_string(p).ok()) {
+    if let Some(text) = data::get("settings").or_else(|| config_path().and_then(|p| fs::read_to_string(p).ok())) {
         let v: Vec<&str> = text.lines().collect();
         if v.len() >= 4 {
             if Path::new(v[0]).is_dir() {
@@ -729,7 +730,7 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let app = App { editor: Default::default(), editing: false, updates: None, version: (false, crate::lang::tr("Проверка обновлений…", "Checking for updates…").into()), job, log: String::new(), status: (crate::lang::tr("Выберите SMD файл", "Choose an SMD file").into(), egui::Color32::GRAY), done: None, rx: None };
+    let app = App { editor: editor::Editor::load(), editing: false, updates: None, version: (false, crate::lang::tr("Проверка обновлений…", "Checking for updates…").into()), job, log: String::new(), status: (crate::lang::tr("Выберите SMD файл", "Choose an SMD file").into(), egui::Color32::GRAY), done: None, rx: None };
     eframe::run_native("GMOD Model maker", options, Box::new(|cc| {
         let mut app = app;
         app.updates = Some(update::start(cc.egui_ctx.clone()));
